@@ -162,33 +162,39 @@ GUI를 화면 영역별 모듈로 분해, 선택 상태를 따르는 액션, 폴
 - git commit 시 knowledge graph(StardustFS 엔티티)에 기록
 - E2E는 별도 테스트 계정(`e2e-test@example.com`), 실제 사용자 계정 오염 금지
 
-## 7-1. 인증 (토큰 기반, 2026-06 전환)
+## 7-1. 인증 (기기 토큰, security-hardening 전환)
 
-`.env`의 `STARDUST_EMAIL`/`STARDUST_PASSWORD`로 매 실행 재로그인하던 방식에서,
-토큰을 자격증명 저장소에 영속화하는 방식으로 전환했다(스펙
-`.kiro/specs/token-auth-transition/`).
+계정 로그인(`login`)은 폐기됐다. 기기는 웹이 발급한 1회용 등록 코드로 등록하고 기기
+전용 토큰을 받는다(스펙 `security-hardening`, 서버 저장소의
+`.kiro/specs/security-hardening/`). 이전 방식(token-auth-transition)은 이 방식으로 대체된다.
 
-- 자격증명 저장소: `{metadata_db}.credentials.json`(소유자 전용 권한). access/refresh
-  토큰 + key_password 보관. 로그인 비밀번호는 저장하지 않는다.
+- 자격증명 저장소: `{metadata_db}.credentials.json`(소유자 전용 권한). v2 형식은
+  `device_id`, `device_name`, `audience:"device"`, access/refresh 토큰만 보관한다.
+  이메일·비밀번호·`key_password` 는 저장하지 않는다(`save()` 가 v2에서 제거).
 - CLI:
-  - `stardustfs.py login --config <cfg> [--email .. --password .. --key-password ..]`
-    — 미지정 시 환경변수/대화형(getpass). 성공 시 토큰 저장.
-  - `stardustfs.py logout --config <cfg>` — 서버 `POST /auth/logout`(refresh 취소,
-    best-effort) 후 저장소 삭제.
+  - `stardustfs.py enroll --config <cfg> --code XXXX-XXXX [--server URL]` — 코드 교환 +
+    키 생성/복원(키 백업 암호는 getpass 로만 입력).
+  - `stardustfs.py key restore [--replace] | rewrap | upgrade-backup`, `metadata versions |
+    restore --version N`.
+  - `stardustfs.py logout --config <cfg>` — 서버 `POST /auth/logout` 후 저장소 삭제.
 - 온라인 명령(devices/get/put 등)·daemon·복구는 저장소 토큰을 사용한다. 토큰이
-  없거나 만료/무효면 CLI 온라인 명령은 "login 필요"(비0), daemon은 오프라인 강등.
+  없거나 거부되면(폐기/refresh 401/403 `device_revoked`) CLI 온라인 명령은 "등록 필요"
+  (비0), daemon은 오프라인 강등하고 `{metadata_db}.clientstate.json` 에 재등록 필요를 기록한다.
+- v1(구형) 저장소는 첫 기동에서 `POST /auth/device-migrate` 로 자동 이행하고, 이 한 번에 한해
+  v1의 key_password로 서버 키 백업을 v2로 승격한다. 실패하면 등록 코드로 재등록한다.
 - 토큰 갱신: access 만료 임박 시 refresh로 자동 갱신, 회전 토큰을 저장소에 기록.
   daemon/CLI 동시 갱신은 파일 락(`{credentials}.lock`)으로 직렬화.
 - 서버: `POST /auth/logout`(user-scoped refresh 취소, 멱등). 미배포 서버는 404 →
   클라이언트가 로컬 삭제로 폴백.
 
 ### 기존 사용자 마이그레이션
-1. `stardustfs.py login --config <cfg>` 1회 실행(저장소 없으면 `.env`의
-   EMAIL/PASSWORD/KEY_PASSWORD를 일회성 입력으로 사용 가능).
+1. 클라이언트를 업데이트하고 daemon/GUI를 시작한다(자동 이행). 실패 시 웹에서 코드를 받아
+   `stardustfs.py enroll`.
 2. `stardustfs.py devices --config <cfg>`로 토큰만으로 접근되는지 확인.
-3. `.env`에서 `STARDUST_EMAIL`/`STARDUST_PASSWORD`/`STARDUST_KEY_PASSWORD` 제거.
-- master.key·metadata_db·서버 device 레코드는 전환과 무관(변경하지 않음).
-  롤백: credentials.json 삭제 + `.env` 복원.
+3. `.env`의 `STARDUST_EMAIL`/`STARDUST_PASSWORD`/`STARDUST_KEY_PASSWORD` 는 더 이상 쓰이지
+   않는다(제거).
+- master.key·metadata_db·서버 device 레코드는 이행과 무관(device_id 유지).
+  롤백은 서버와 클라이언트를 함께 되돌린다는 전제다([SECURITY_CUTOVER_CLIENT.md](SECURITY_CUTOVER_CLIENT.md)).
 
 ## 8. 빌드/테스트/실행 명령
 

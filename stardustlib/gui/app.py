@@ -208,6 +208,7 @@ class StardustApp(
         file_menu = _dropdown([
             (t["new_config"], self._new_config),
             (t["choose_config"], self._choose_config),
+            (t["restore_key"], self._restore_key),
         ])
         lang_menu = _dropdown([
             (t["lang_ko"], lambda: self._set_language("ko")),

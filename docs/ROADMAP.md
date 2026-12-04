@@ -16,7 +16,7 @@ AES-256-GCM으로 암호화 저장되고, 메타데이터는 중앙 서버로 �
 | MVP1 | 로컬 암호화 저장 (암호화 엔진, 스토리지 통합) | 완료 |
 | MVP2 | 멀티디바이스 동기화 (tombstone 삭제, CAS, 원격 소스, P2P, 릴레이, version 롱폴링) | 완료 |
 | MVP10 | CLI 가상 파일서버 — WebDAV 제거, `stardust put/get/ls` 업/다운로드 | 완료 |
-| 인증 | 토큰 기반 전환 (credentials.json, login/logout) | 완료 |
+| 인증 | 토큰 기반 전환 (credentials.json, login/logout) | 완료 → security-hardening 으로 기기 토큰(enroll)으로 대체 |
 | MVP3 | 암호화 리플리케이션 — 청킹, ≥3 홀더 복제, 호혜 회계, 자동 backup/heal | 완료 |
 | 전송 | NAT 캐스케이드 — 직접 TCP → 홀펀칭 UDP → 서버 릴레이 (UPnP 폐지) | 완료 |
 | 스토리지 | 루프백을 FAT 이미지(pyfatfs)로 전환, 스필오버/티어링/디태치 | 완료 |

@@ -25,6 +25,7 @@ from hypothesis import strategies as st
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from tests import peer_mock
 from stardustlib.storage_pool import StoragePool
 from stardustlib.metadata_store import MetadataStore
 from stardustlib.p2p_server import P2PServer
@@ -287,6 +288,7 @@ class _MockCentral:
     async def start(self):
         app = web.Application()
         app.router.add_post("/auth/verify", self._verify)
+        app.router.add_post("/auth/peer-token", self._peer_token)
         app.router.add_get("/routing/{device_id}", self._routing)
         self._runner = web.AppRunner(app)
         await self._runner.setup()
@@ -299,9 +301,12 @@ class _MockCentral:
 
     async def _verify(self, request):
         body = await request.json()
-        if body.get("token") == _VALID_TOKEN:
-            return web.json_response({"valid": True, "user_id": _USER_ID})
-        return web.json_response({"valid": False})
+        return web.json_response(
+            peer_mock.verify_result(body.get("token"), {_VALID_TOKEN: _USER_ID})
+        )
+
+    async def _peer_token(self, request):
+        return await peer_mock.issue_peer_token(request, {_VALID_TOKEN: _USER_ID})
 
     async def _routing(self, request):
         return web.json_response({
@@ -343,7 +348,7 @@ async def two_device_env():
     central = _MockCentral(f"127.0.0.1:{p2p_port}")
     await central.start()
     a_auth = _FakeAuth(central.url)
-    p2p = P2PServer(a_storage_pool, a_auth, p2p_port, central.url)
+    p2p = P2PServer(a_storage_pool, a_auth, p2p_port, central.url, device_id="dev-A")
     await p2p.start()
 
     yield a_dir1, a_dir2, central, f"127.0.0.1:{p2p_port}"

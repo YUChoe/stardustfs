@@ -100,8 +100,8 @@ HTTP 500을 내던 버그가 있었다 — 2026-06-07 수정.) 맞는 소스가 
   읽기(`/p2p/read_chunk`, offset/length)로 이어붙인다. 암호문 실제 크기는 평문과
   다르므로 짧은 읽기(요청보다 적게 반환)를 EOF로 간주한다. 4 MiB 이하 파일은 기존
   단일 경로(하위호환).
-- 각 청크는 기존 캐스케이드(직접 TCP → 홀펀칭 UDP → 릴레이)와 auth_token 인가를 그대로
-  탄다. 4 MiB는 rudp(≈3500 프래그먼트)·홀더 100MB 한계 내라 홀펀칭 UDP로 안정 전송.
+- 각 청크는 기존 캐스케이드(직접 TCP → 홀펀칭 UDP → 릴레이)와 같은 인가(직접/UDP는 Peer_Token,
+  릴레이는 서버 주입 요청자)를 그대로 탄다. 4 MiB는 rudp(≈3500 프래그먼트)·홀더 100MB 한계 내라 홀펀칭 UDP로 안정 전송.
   스펙: `.kiro/specs/remote-chunked-transfer/`.
 
 ## 복제 청크 무결성 검증
@@ -122,13 +122,24 @@ HTTP 500을 내던 버그가 있었다 — 2026-06-07 수정.) 맞는 소스가 
 
 ## UDP/릴레이 인가
 
-UDP와 릴레이 경로에는 서버 게이트키퍼가 없으므로, 파일 op 요청 본문에 소유자
-`auth_token`을 실어 홀더가 직접 검증한다(`p2p_server.dispatch_async`).
+직접 TCP와 UDP 경로에는 서버 게이트키퍼가 없으므로, 요청 본문에 계정 토큰이 아니라
+**Peer_Token**(`aud=p2p`, 120초)을 실어 홀더가 직접 검증한다(`peer_auth.PeerAuthorizer`,
+`p2p_server.dispatch_async`). 토큰은 `POST /auth/peer-token` 으로 발급받으며
+`PeerTokenProvider` 가 (holder, scope)별로 만료 30초 전까지 재사용한다.
 
-- 파일 데이터 op: 요청자가 로컬 user_id와 같아야 한다(같은 사용자 디바이스 간만).
-  불일치 시 401/403.
-- 복제본 op(replica_*): 교차 사용자 상호 호스팅이므로 `/auth/verify`(same_user=False)로
-  요청자를 도출하고, 소유자=요청자 인가는 ParityStore가 청크 단위로 집행한다.
+호스트 검증 순서: `/auth/verify` 가 `kind=peer` 로 valid → `holder_device_id` 가 이 기기의
+device_id와 같음 → op가 scope에 포함(`replica_store`/`replica_fetch`/`replica_delete`/`file`) →
+`replica_delete` 는 토큰의 `chunk_id` 와 요청 chunk_id 일치 → 파일 op는 user_id가 로컬 사용자와
+일치. 어긋나면 401/403. 검증 결과는 토큰 해시별로 `exp`까지 메모리에 캐시한다.
+
+- 파일 데이터 op(scope `file`): 같은 사용자 디바이스 간만.
+- 복제본 op(replica_*): 교차 사용자 상호 호스팅이므로 user 일치는 요구하지 않고, 소유자=요청자
+  인가는 ParityStore가 청크 단위로 집행한다. `replica_delete` 만 chunk에 묶어 발급한다.
+- 릴레이: payload에 토큰을 싣지 않는다. 서버가 인증한 `requester_user_id` 를 폴링 응답에 넣어
+  주고, `RelayWorker` 가 이를 ParityStore 요청자(복제본 op) 또는 같은-사용자 확인(파일 op)에
+  쓴다. 요청자 신원이 없으면 401.
+- 피어 간 전송은 평문(TCP/UDP)이다. 청크 본문은 소유자 키 암호문이고, 토큰 노출 피해는
+  Peer_Token의 holder·scope·exp로 제한된다(TLS는 후속 과제).
 
 ## 실패 처리와 한계
 

@@ -37,7 +37,14 @@ from stardustlib.p2p_server import P2PServer
 from stardustlib.remote_source import RemoteSource
 from stardustlib.storage_source import DirectorySource
 
-SERVER_URL = os.environ.get("STARDUST_TEST_SERVER_URL", "https://stardustfs.noizze.net")
+# 운영 서버(기본값)로 접속하지 않는다. 로컬 테스트 서버를 명시한 경우에만 실행한다.
+# 새 인증 모델(등록 코드)에서는 서버가 발급한 코드 기반 fixture가 필요하다.
+SERVER_URL = os.environ.get("STARDUST_TEST_SERVER_URL", "")
+if not SERVER_URL:
+    pytest.skip(
+        "STARDUST_TEST_SERVER_URL 미설정 — 실서버 E2E는 로컬 서버를 명시해야 실행한다",
+        allow_module_level=True,
+    )
 EMAIL = os.environ.get("STARDUST_TEST_EMAIL", "e2e-test@example.com")
 PASSWORD = os.environ.get("STARDUST_TEST_PASSWORD", "e2e-test-password-2026")
 

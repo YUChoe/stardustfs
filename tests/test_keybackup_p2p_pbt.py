@@ -55,8 +55,9 @@ def test_property5_blob_structure(master_key, password):
     engine = KeyBackupEngine()
     blob = engine.encrypt_for_backup(master_key, password)
     # 최소 크기: 16 + 12 + 16 + len(master_key)
+    # v2 헤더 6바이트(SDKB + 버전 + KDF) + salt + iv + tag + ciphertext
     expected_min = (
-        engine.SALT_SIZE + engine.IV_SIZE + engine.TAG_SIZE + len(master_key)
+        6 + engine.SALT_SIZE + engine.IV_SIZE + engine.TAG_SIZE + len(master_key)
     )
     assert len(blob) == expected_min
 

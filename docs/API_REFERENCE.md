@@ -113,29 +113,94 @@ SQLite(SQLCipher 가능 시 암호화, 아니면 표준 sqlite3 폴백) + WAL. �
 |--------|------|
 | `initial_sync()` | 서버 메타데이터 다운로드·병합(1회) |
 | `start_periodic_sync()` | 주기 폴링 + version 롱폴 루프 시작 |
-| `upload_metadata()` | pending 변경을 CAS로 업로드 |
+| `upload_metadata(force=False)` | pending 변경을 CAS로 업로드(항상 `X-Base-Version` 조건). `force=True`는 pending 없이도 blob 업로드 1회 |
 | `mark_dirty()` | 즉시 업로드가 필요한 변경 표시 |
 | `reconcile_if_stale() -> bool` | 장기 오프라인 후 재조정 |
-| `upload_key(blob)` / `download_key()` | 마스터키 백업 blob 업/다운로드 |
+| `key_mismatch` (속성) | AES-GCM 인증 실패(InvalidTag)로 동기화가 중단된 상태 |
 | `stop()` | 루프 정지 |
 
 `conflict_resolver.ConflictResolver`가 충돌 시 사본 생성 전략(`copy`)을 수행한다.
+
+첫 업로드(서버에 메타데이터 없음)는 `X-Base-Version: 0` 생성 전용이다. 409(다른 기기가
+먼저 생성)이면 서버 데이터를 병합한 뒤 `upload_metadata(force=True)` 를 한 번 수행한다.
+헤더 없는 `PUT /sync/metadata` 는 보내지 않는다. 서버가 428 또는 409 `mode_mismatch` 로
+거부하면 상태 파일(`clientstate`)에 사유를 남기고 업로드를 중단한다.
+`KeyMismatchError` 는 `_decrypt_blob` 의 InvalidTag 일 때만 발생한다. 짧은 blob은
+`CorruptServerBlobError`, 복호화된 DB를 열 수 없으면 `MetadataSyncError` 다.
+
+### `metadata_history`
+
+`fetch_versions(auth)` → `GET /sync/metadata/versions`. `restore_version(sync_client, n)`
+→ 버전 n(blob: `?version=n`, records: `/records/snapshot?version=n`)을 내려받아 다른 레코드는
+version을 올려 pending, 로컬에만 있는 경로는 tombstone으로 만들고 CAS 업로드한다.
+`RestoreReport(version, restored, tombstoned, missing, uploaded)`. 410이면
+`VersionNotRetainedError`.
 
 ## 인증·디바이스
 
 ### `auth_client.AuthClient`
 
-`login(email, password)`, `refresh_token()`, `get_valid_token()`, `logout()`,
-`load_from_store()`, `set_key_password(pw)`, 속성 `is_authenticated`, `is_offline`,
-`user_id`, `key_password`, `close()`.
+기기 토큰 클라이언트. 계정 이메일/비밀번호는 다루지 않는다(`login`·`set_key_password` 제거).
+
+- `enroll(code, *, os_info, connection_address, client_version="", client_nonce=None) -> dict`
+  — `POST /enroll`. 응답(`key_backup`, `metadata` 포함)을 반환하고 v2 저장소에 기록한다.
+  `device_public_key` 는 보내지 않는다. 400 → `EnrollmentError`, 404 →
+  `ServerUpdateRequiredError`, 네트워크/5xx → `AuthenticationError`(오프라인 표시).
+- `migrate_legacy(*, name, os_info, connection_address)` — v1 저장소의 Legacy refresh를
+  `POST /auth/device-migrate` 로 기기 토큰으로 교환. `has_legacy_credentials`,
+  `legacy_key_password`(이행 1회 승격용), `discard_legacy()`.
+- `refresh_token()`: 401/403이면 토큰을 지우고 `EnrollmentRequiredError`(재등록 필요).
+  `get_valid_token()`, `logout()`, `load_from_store()`.
+- `check_revoked(response)`: 403 `device_revoked` 이면 재등록 필요 상태로 바꾸고 True.
+  `mark_enrollment_required(reason)`, `enrollment_required`.
+- 속성: `is_authenticated`, `is_offline`, `user_id`, `device_id`, `device_name`,
+  `server_url`, `close()`.
 
 토큰은 `credential_store.CredentialStore`(`<metadata_db>.credentials.json`,
 소유자 전용)에 영속화된다: `load`, `save`, `clear`, `exists`, `path`, `lock_path`,
-그리고 동시 갱신 직렬화용 `file_lock(lock_path, timeout)`.
+그리고 동시 갱신 직렬화용 `file_lock(lock_path, timeout)`. v2 형식:
+`{version:2, server_url, user_id, device_id, device_name, audience:"device", access_token,
+refresh_token, access_expires_at}`. `email`, `key_password` 는 `save()` 가 v2에서 제거한다.
+`is_legacy_store(data)` 는 v1 판별.
+
+`client_state`(`<metadata_db>.clientstate.json`)는 GUI가 읽는 조치 필요 상태(`enrollment`,
+`key`: missing/mismatch, `sync`)다. 비밀은 담지 않는다.
+
+### `enrollment`
+
+`enroll_device(config, code, prompts, server_url=None) -> EnrollResult` (등록 + 키 결정,
+응답 유실에 대비해 코드 해시와 `client_nonce` 를 `<metadata_db>.enroll-nonce.json` 에 잠시
+보관), `migrate_if_needed(auth, config, key_file)` (v1 자동 이행 + 백업 승격 1회),
+`set_server_url(config_path, url)`.
+
+### `key_setup`
+
+키 백업 암호는 `KeyPrompts` 콜백으로만 받는다(저장·로그 금지).
+
+| 함수 | 설명 |
+|------|------|
+| `provision_key(auth, key_file, key_backup, prompts)` | 등록 직후 결정: 백업 없음 → 생성(`If-None-Match: *`, 412면 복원으로 전환), 있음 → 복원 |
+| `restore_key(auth, key_file, prompts, replace=False)` | 서버 백업에서 복원. 로컬과 다르면 중단, `replace=True`+확인 시 `.bak-<timestamp>` 보존 후 원자적 교체. v1 백업은 복원 직후 v2 승격 시도(실패해도 성공) |
+| `rewrap_key(auth, prompts)` | 백업 암호 변경(`If-Match`, 412면 중단) |
+| `upgrade_backup(auth, key_file, prompts)` | v1 → v2 승격(로컬 키와 같을 때만) |
+| `upgrade_after_migration(auth, key_file, key_password)` | v1 저장소 이행 1회 승격 |
+| `write_key_file_atomic(path, key)` | 임시 파일 → fsync → `os.replace`, 소유자 전용 권한 |
+
+`key_backup_engine`: v2 형식(`SDKB`+0x02+KDF 0x01(PBKDF2-SHA256 600,000회)+salt16+iv12+tag16+ct32,
+앞 6바이트가 GCM AAD). `blob_format(blob)` → 1/2. 복호화는 v1·v2 모두 읽는다.
+
+### `peer_token`, `peer_auth`
+
+`PeerTokenProvider(auth, server_url).get(holder_device_id, scope, chunk_id=None)` — 직접
+TCP/UDP용 Peer_Token(`POST /auth/peer-token`). (holder, scope)별 캐시, 만료 30초 전 갱신,
+`replica_delete` 는 chunk별 발급. 상수 `SCOPE_REPLICA`, `SCOPE_DELETE`, `SCOPE_FILE`.
+`PeerAuthorizer.authorize(token, op, chunk_id, same_user=True)` — 호스트 측 검증
+(`/auth/verify` kind=peer, holder == 내 device_id, scope, replica_delete의 chunk 일치,
+파일 op는 user 일치) + 토큰 해시별 `exp`까지 결과 캐시.
 
 ### `device_manager.DeviceManager`
 
-`register()`, `list_devices()`, `report_sources(sources)`, `list_all_sources()`,
+`register()`(자격증명의 device_id 확인, `POST /devices` 없음), `list_devices()`, `report_sources(sources)`, `list_all_sources()`,
 `start_source_report(...)`, `start_heartbeat()`, `stop()`,
 `get_connection_address()`/`set_connection_address(addr)`, 속성 `device_id`,
 `is_offline`, `heartbeat_interval`, `consecutive_failures`.
@@ -234,7 +299,8 @@ AES-256-GCM. blob 구조는 `salt(16) + iv(12) + tag(16) + ciphertext`.
   마운트·(선택) 초기 동기화까지. 실패 시 오프라인 강등(`online=False`).
 - `commands`: 명령 핸들러(`cmd_ls`, `cmd_df`, `cmd_status`, `cmd_devices`, `cmd_put`,
   `cmd_get`, `cmd_rm`, `cmd_mkdir`, `cmd_mv`, `cmd_cp`, `cmd_backup`, `cmd_restore`,
-  `cmd_heal`, `cmd_login`, `cmd_logout`). `format`은 출력 포매터.
+  `cmd_heal`, `cmd_logout`). `commands_security`: `cmd_enroll`, `cmd_key`(restore/rewrap/upgrade-backup),
+  `cmd_metadata`(versions/restore). `login` 은 제거됐다. `format`은 출력 포매터.
 
 ### `gui/`
 
@@ -245,8 +311,8 @@ Tkinter 데스크톱 파일탐색기. 백엔드 동작은 `actions`가 재노출
 | `app` | 메인 창·메뉴·폴링 루프 |
 | `session`, `panel_files`, `panel_mgmt`, `statusbar`, `file_ops`, `widgets/` | 화면 영역별 구성 |
 | `act_core` | 세션 개방·캐시, 온라인 실행 래퍼, 목록 조회(`browse`, `invalidate`, `metadata_mtime`, `RemotePathExists`) |
-| `act_auth` | `login(config, email, password, key_password=None)`, `logout`, `is_logged_in`, `account_email` |
-| `act_storage` | `create_config(base_dir, server_url, device_name, generate_key=True, p2p_port=9090)`, `list_sources`, `add_source`, `create_storage_image`, `delete_storage_image`, `detach_source` |
+| `act_auth` | `enroll(config, code, server_url, key_password, key_password_confirm="")`, `restore_key(config, key_password)`, `logout`, `is_logged_in`, `account_label`, `client_problems` |
+| `act_storage` | `create_config(base_dir, server_url, device_name, generate_key=None, p2p_port=9090)`(서버가 있으면 키를 만들지 않는다), `list_sources`, `add_source`, `create_storage_image`, `delete_storage_image`, `detach_source` |
 | `act_files` | `put_file`, `get_file`, `mkdir`, `remove_many`, `move`, `copy` (전송은 daemon 제어 채널에 위임) |
 | `act_daemon` | `daemon_status`, `daemon_start`, `daemon_signal_stop`, `daemon_signal_reload` |
 | `act_replication` | `backup_paths`, `restore_paths`, `heal_paths`, `announce_paths`, `replica_counts`, `replication_progress` |

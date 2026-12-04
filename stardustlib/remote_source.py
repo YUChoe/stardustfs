@@ -19,6 +19,7 @@ import httpx
 
 from stardustlib.auth_client import AuthClient
 from stardustlib.exceptions import AuthenticationError
+from stardustlib.peer_token import SCOPE_FILE, PeerTokenError, PeerTokenProvider
 from stardustlib.storage_source import StorageSource
 
 logger = logging.getLogger(__name__)
@@ -144,6 +145,8 @@ class RemoteSource(StorageSource):
         self._timeout = timeout
         self._peer_address: str | None = None
         self._client = httpx.AsyncClient(timeout=timeout)
+        # 직접 TCP/UDP 요청에 싣는 holder·scope 제한 피어 토큰(계정 토큰은 보내지 않는다)
+        self._peer_tokens = PeerTokenProvider(auth_client, self._server_url)
         self._io = _EventLoopThread.get_instance()
         # 재네고시에이션(refresh) throttle: 마지막 시도 시각, 최소 간격(초)
         self._last_refresh_at: float = 0.0
@@ -510,7 +513,8 @@ class RemoteSource(StorageSource):
     ) -> dict[str, Any]:
         """P2P Server에 POST 요청을 보낸다.
 
-        토큰 만료(401) 시 갱신 후 1회 재시도한다.
+        직접 TCP/UDP에는 피어 토큰(scope ``file``)을 싣고, 릴레이에는 토큰을 싣지 않는다.
+        홀더가 토큰을 거부(401)하면 캐시를 비우고 새 토큰으로 1회 재시도한다.
         """
         return await self._do_p2p_request(endpoint, payload, retry=True)
 
@@ -523,12 +527,15 @@ class RemoteSource(StorageSource):
     ) -> dict[str, Any]:
         """실제 P2P 요청 수행. retry=True이면 401 시 토큰 갱신 후 재시도."""
         try:
-            token = await self._auth_client.get_valid_token()
-        except AuthenticationError as e:
-            raise OSError(
-                f"RemoteSource '{self._source_id}': "
-                f"authentication failed: {e}"
-            ) from e
+            token = await self._peer_tokens.get(self._device_id, SCOPE_FILE)
+        except PeerTokenError as e:
+            # 피어 토큰 없이는 직접 경로를 쓸 수 없다. 릴레이는 서버가 신원을 주입한다.
+            logger.info(
+                "피어 토큰 발급 실패(%s) — 릴레이로 진행: %s", e, self._device_id,
+            )
+            return await self._relay_fallback(
+                endpoint, payload, OSError(f"peer token unavailable: {e}")
+            )
 
         request_body = {**payload, "auth_token": token}
         url = f"http://{self._peer_address}{endpoint}"
@@ -565,13 +572,7 @@ class RemoteSource(StorageSource):
 
         # 401 시 토큰 갱신 후 1회 재시도
         if response.status_code == 401 and retry:
-            try:
-                await self._auth_client.refresh_token()
-            except AuthenticationError as e:
-                raise OSError(
-                    f"RemoteSource '{self._source_id}': "
-                    f"token refresh failed: {e}"
-                ) from e
+            self._peer_tokens.invalidate(self._device_id)
             return await self._do_p2p_request(
                 endpoint, payload, retry=False
             )
@@ -607,8 +608,8 @@ class RemoteSource(StorageSource):
     ) -> dict[str, Any]:
         """직접 TCP 실패 시 (1) 홀펀칭 UDP → (2) 릴레이 순으로 fallback한다.
 
-        payload는 auth_token을 포함한다(홀더가 UDP/릴레이에서 토큰 검증). UDP가 200을
-        반환하면 그 result를, 비-200/예외면 릴레이로 넘어간다.
+        payload는 피어 토큰(auth_token)을 포함한다(홀더가 UDP에서 검증). UDP가 200을
+        반환하면 그 result를, 비-200/예외면 릴레이로 넘어간다(릴레이에는 토큰을 싣지 않음).
         """
         op = self._ENDPOINT_OP.get(endpoint)
         # (1) 홀펀칭 UDP
@@ -660,6 +661,8 @@ class RemoteSource(StorageSource):
 
         from stardustlib.relay_client import RelayClient
 
+        # 릴레이 payload에는 토큰을 싣지 않는다(서버가 요청자 신원을 주입한다).
+        payload = {k: v for k, v in payload.items() if k != "auth_token"}
         relay = RelayClient(
             self._auth_client,
             self._server_url,

@@ -2,7 +2,7 @@
 
 두 가지 진입을 제공한다.
 - open(): 오프라인(로컬 코어)만 조립. df/ls/status 등 서버 불필요 명령용. 동기.
-- open_online(): 로그인 → device 등록/조회 → remote 마운트 → (선택) 1회 메타데이터
+- open_online(): 기기 토큰 → device 조회 → remote 마운트 → (선택) 1회 메타데이터
   동기화까지 수행. devices 및 향후 get/put 등 서버 필요 명령용. 단일 asyncio.run
   안에서 setup→op→teardown 을 처리한다 (auth_client의 httpx 루프 바인딩 때문).
 
@@ -13,26 +13,10 @@ read_file/write_file의 원격 경로는 remote_source의 전용 이벤트 루�
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 
 from stardustlib.config_loader import ConfigLoader
 
 logger = logging.getLogger(__name__)
-
-
-def _identify_self(my_devices: list[dict], device_name: str) -> str | None:
-    """device 목록에서 (name, os)로 자기 device의 id를 찾는다.
-
-    서버는 (user_id, name, os)로 device를 식별하므로 같은 기준으로 매칭한다.
-    찾지 못하면 None (이 device가 아직 등록되지 않음 — daemon 미실행).
-    """
-    from stardustlib.device_manager import _get_os_info
-
-    os_info = _get_os_info()
-    for device in my_devices:
-        if device.get("name") == device_name and device.get("os") == os_info:
-            return device.get("id")
-    return None
 
 
 async def _fetch_target_copies(auth, server_url: str) -> int | None:
@@ -113,14 +97,11 @@ class CLISession:
         server.url 미설정 또는 인증 실패 시 오프라인 세션으로 강등한다
         (online=False). sync=True면 1회 메타데이터 동기화를 수행한다.
         """
-        from stardustfs import (
-            _build_core,
-            _mount_remote_sources,
-            _restore_key_from_server,
-        )
+        from stardustfs import _build_core, _mount_remote_sources
         from stardustlib.auth_client import AuthClient
         from stardustlib.credential_store import CredentialStore
         from stardustlib.device_manager import DeviceManager
+        from stardustlib.enrollment import migrate_if_needed
         from stardustlib.exceptions import AuthenticationError
 
         config = ConfigLoader(config_path).load()
@@ -132,13 +113,17 @@ class CLISession:
             storage_pool, metadata, _enc, _db = _build_core(config)
             return cls(storage_pool, metadata)
 
-        # 저장된 토큰으로 인증 (비밀번호는 사용하지 않음). 토큰 없거나 무효면
-        # 오프라인 세션으로 강등 → 온라인 명령은 dispatcher에서 'login 필요' 처리.
+        # 저장된 기기 토큰으로 인증 (계정 비밀번호 없음). v1 저장소는 한 번 자동 이행한다.
+        # 토큰 없거나 무효면 오프라인 세션으로 강등 → 온라인 명령은 dispatcher에서
+        # '등록 필요' 처리.
         store = CredentialStore(config["metadata_db"])
         auth = AuthClient(server_url, credential_store=store)
-        if not auth.load_from_store():
+        loaded = auth.load_from_store()
+        if not loaded and auth.has_legacy_credentials:
+            loaded = await migrate_if_needed(auth, config, config.get("key_file"))
+        if not loaded:
             logger.warning(
-                "저장된 자격증명이 없습니다. 'stardustfs login'을 먼저 실행하세요."
+                "기기 등록이 필요합니다. 'stardustfs enroll --code XXXX-XXXX'을 먼저 실행하세요."
             )
             await auth.close()
             storage_pool, metadata, _enc, _db = _build_core(config)
@@ -147,17 +132,16 @@ class CLISession:
             await auth.get_valid_token()
         except AuthenticationError as e:
             logger.warning(
-                "토큰이 만료/무효합니다 (%s). 'stardustfs login'을 다시 실행하세요.",
+                "토큰이 만료/무효합니다 (%s). 재등록이 필요할 수 있습니다: "
+                "'stardustfs enroll --code XXXX-XXXX'",
                 e,
             )
             await auth.close()
             storage_pool, metadata, _enc, _db = _build_core(config)
             return cls(storage_pool, metadata)
 
-        key_file = config.get("key_file")
-        if key_file and not Path(key_file).exists():
-            await _restore_key_from_server(auth, key_file, logger)
-
+        # 키는 등록 때 한 번만 결정한다. 키 파일이 없으면 자동 복원하지 않고
+        # _build_core 가 오류로 종료한다('stardustfs key restore' 안내).
         storage_pool, metadata, _enc, db_key = _build_core(config)
 
         device_name = server.get("device_name", "unknown")
@@ -165,27 +149,12 @@ class CLISession:
         p2p_port = p2p.get("port", 9090)
         device_mgr = DeviceManager(auth, server_url, device_name, p2p_port)
 
-        # CLI는 register()하지 않는다 — daemon이 보정해 둔 connection_address(공인
-        # IP)를 CLI의 LAN 주소로 덮어쓰지 않기 위함. 대신 device 목록에서 (name,
-        # os)로 자기 device를 식별해 device_id만 얻는다. 등록·주소 보정은 daemon이
-        # 소유한다.
+        # device_id 는 등록(enroll) 때 자격증명에 저장된 값을 쓴다(이름/OS 매칭 없음).
+        # 주소 보정은 daemon이 소유하므로 CLI는 heartbeat/주소 갱신을 하지 않는다.
         my_devices = await device_mgr.list_devices()
-        self_device_id = _identify_self(my_devices, device_name)
-        if self_device_id is not None:
-            storage_pool.device_id = self_device_id
-            device_mgr._device_id = self_device_id
-        else:
-            # 자기 device를 특정하지 못하면 복제 배치에서 자기 기기를 제외하지 못해
-            # 자기 자신을 홀더로 고를 수 있다. 무엇으로 조회했는지 남겨 진단 가능하게.
-            from stardustlib.device_manager import _get_os_info
-
-            logger.warning(
-                "이 device를 서버 목록에서 찾지 못했습니다 (name=%s, os=%s). "
-                "등록된 device: %s. daemon을 먼저 실행해 등록하세요. "
-                "원격 라우팅과 자기 기기 제외 없이 진행합니다.",
-                device_name, _get_os_info(),
-                [(d.get("name"), d.get("os")) for d in my_devices],
-            )
+        self_device_id = auth.device_id
+        storage_pool.device_id = self_device_id
+        device_mgr._device_id = self_device_id
         _mount_remote_sources(
             config, storage_pool, auth, server_url,
             my_devices=my_devices, self_device_id=self_device_id,

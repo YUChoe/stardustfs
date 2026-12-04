@@ -21,15 +21,15 @@ def create_config(
     base_dir: str,
     server_url: str | None,
     device_name: str,
-    generate_key: bool = True,
+    generate_key: bool | None = None,
     p2p_port: int = 9090,
 ) -> str:
     """base_dir에 v2 설정·스토리지 폴더를 만들고 config.json 경로를 반환한다.
 
     - directory 소스 1개(base/storage), metadata_db, key_file(base/master.key).
-    - generate_key=True(첫 디바이스): master.key를 새로 생성.
-    - generate_key=False(기존 계정): key_file은 생성하지 않음 → 로그인(키 백업 암호
-      포함) 후 첫 온라인 작업에서 서버 백업으로 복원된다.
+    - 키는 사용자가 고르지 않는다. 서버가 있으면(server_url) key_file을 만들지 않고
+      기기 등록(enroll) 때 서버 응답에 따라 생성/복원한다. 서버가 없으면(오프라인 전용)
+      master.key를 새로 생성한다. generate_key는 이 기본값을 덮어쓰는 테스트/스크립트용.
     - server_url이 비면 오프라인 전용 설정(server.url=null).
     """
     base = os.path.abspath(base_dir)
@@ -37,6 +37,8 @@ def create_config(
     os.makedirs(storage, exist_ok=True)
 
     key_path = os.path.join(base, "master.key")
+    if generate_key is None:
+        generate_key = not server_url
     if generate_key and not os.path.exists(key_path):
         with open(key_path, "wb") as f:
             f.write(os.urandom(32))

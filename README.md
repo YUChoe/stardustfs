@@ -8,7 +8,8 @@
   서버는 암호문과 version만 다룬다(zero-knowledge).
 - 멀티디바이스: 메타데이터는 중앙 서버를 통해 동기화(변경 레코드만 증분 전송), 파일은
   청크를 보관한 디바이스에서 P2P(직접/릴레이)로 전송. 필요한 범위만 부분 읽기 가능.
-- 인증: 토큰 기반. `login`으로 토큰을 자격증명 저장소에 보관하고 자동 갱신.
+- 인증: 기기 토큰 기반. 웹에서 받은 1회용 등록 코드로 `enroll`(계정 비밀번호는 기기에 입력·저장하지
+  않음). 토큰은 자격증명 저장소에 보관하고 자동 갱신. 키 백업 암호는 저장하지 않고 필요할 때마다 입력.
 
 중앙 서버는 별도 저장소 [`../stardustfs-server`](../stardustfs-server)에 있다.
 
@@ -24,8 +25,10 @@
 ## CLI 명령
 
 ```
-stardustfs.py login   --config <cfg> [--email .. --password .. --key-password ..]
+stardustfs.py enroll  --config <cfg> --code XXXX-XXXX [--server URL]   # 웹에서 받은 등록 코드
 stardustfs.py logout  --config <cfg>
+stardustfs.py key restore [--replace] | rewrap | upgrade-backup       # 마스터키 백업 관리
+stardustfs.py metadata versions | restore --version N                 # 메타데이터 버전 조회/복원
 stardustfs.py ls      [경로]          # 가상 경로 목록
 stardustfs.py df                       # 총/가용 용량
 stardustfs.py status                   # 동기화 상태(보류 변경 수)

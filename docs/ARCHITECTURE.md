@@ -28,7 +28,7 @@ WebDAV 실시간 마운트는 제거되었다.
 │  - device 등록/heartbeat│  │  - ls/df/status    │  │  - 파일탐색기       │
 │  - P2P 서버 + 릴레이 워커│  │  - put/get/rm/...  │  │  - daemon 감독      │
 │  - 주기/롱폴 메타 동기화 │  │  - devices         │  │  - 스토리지·디바이스 │
-│  - 복제 스케줄러         │  │  - login/logout    │  │  - 트레이 상주      │
+│  - 복제 스케줄러         │  │  - enroll/logout   │  │  - 트레이 상주      │
 │  - 제어 채널 /ctl/*     │  └─────────┬──────────┘  └─────────┬──────────┘
 └───────────┬─────────────┘            │ 전송 위임(/ctl/put·get) │
             │        메타데이터 SQLite (WAL, 동시 접근)          │
@@ -106,8 +106,9 @@ WebDAV 실시간 마운트는 제거되었다.
   제공한다. (교차 디바이스 P2P 읽기의 축출 폴백은 후속 — 그래서 기본 비활성.)
 - `remote_source.py`: 원격 디바이스 프록시. 전용 백그라운드 이벤트 루프에서 직접
   TCP → 홀펀칭 UDP(주입된 udp_transport) → 릴레이 캐스케이드로 P2P op를 전송한다.
-  동기 메서드로 자가 브리지. UDP/릴레이 파일 op는 요청 본문에 소유자 auth_token을
-  실어 홀더가 같은 사용자임을 검증한다.
+  동기 메서드로 자가 브리지. 직접 TCP/UDP 요청에는 계정 토큰이 아니라 holder·scope에
+  묶인 120초 Peer_Token(`peer_token.PeerTokenProvider`)을 싣고, 홀더가 `/auth/verify` 와
+  `peer_auth.PeerAuthorizer` 로 검증한다. 릴레이 payload에는 토큰이 없다.
 - `p2p_server.py` / `relay_client.py` / `relay_worker.py`: P2P 서버와 서버 경유 릴레이.
 - 홀펀칭 전송(상세 [TRANSPORT.md](./TRANSPORT.md)): `rudp.py`(순수 파이썬 신뢰성 UDP,
   프래그먼트·ACK·재전송·송신 윈도우), `p2p_udp.py`(rudp 위 P2P op, dispatch_async
@@ -145,11 +146,16 @@ WebDAV 실시간 마운트는 제거되었다.
 
 ## 중앙 서버 (별도 저장소 ../stardustfs-server, FastAPI)
 
-- 인증: `/auth/register`·`/auth/login`(access 15분 + refresh 30일 회전)·`/auth/refresh`·
-  `/auth/logout`(refresh 취소)·`/auth/verify`(P2P 토큰 위임 검증).
-- device: `/devices` 등록/목록(같은 (user, name, os)면 재사용).
+- 인증: 웹은 `/auth/login`(aud=web). 기기는 웹이 발급한 1회용 코드를 `/enroll` 로 교환해
+  Device_Token(aud=device, access 15분 + refresh 90일 회전)을 받는다. `/auth/refresh`·
+  `/auth/logout`·`/auth/peer-token`(holder·scope 제한 120초 토큰)·`/auth/verify`(Peer_Token만
+  valid)·`/auth/device-migrate`(구버전 refresh → 기기 토큰, 1회성).
+- device: 웹이 `POST /devices` 로 만들고 코드 발급·폐기·삭제한다. 기기는 자기 등록을 하지
+  않는다(클라이언트는 `POST /devices` 를 호출하지 않는다).
 - 메타데이터 백업/동기화: 암호화 blob + version(CAS 낙관적 잠금, version 롱폴).
-- key 백업: 마스터키를 key_password로 암호화한 blob 보관(zero-knowledge).
+- key 백업: 마스터키를 키 백업 암호로 암호화한 v2 blob 보관(zero-knowledge). 조건부 쓰기
+  (`If-None-Match: *` 생성, `If-Match` 교체), 조건 없는 PUT은 428, 이력 10개 보관. 클라이언트는
+  등록 시 한 번만 키를 결정하고 암호를 저장하지 않는다(`key_setup`).
 - 라우팅/릴레이: 디바이스 접속 주소 조회, 직접 연결 불가 시 HTTP 롱폴 릴레이.
 - 리플리케이션 제어 평면: `/replication/*`(청크 레지스트리·배치·카피 위치·건강성),
   chunks/replicas/hosting 테이블 + 호혜 회계(provided·hosted, 0.5 호혜 쿼터).
@@ -241,9 +247,11 @@ WebDAV 실시간 마운트는 제거되었다.
   3s)으로 시도하고, 실패하면 홀펀칭 UDP, 그래도 실패하면 서버 릴레이로 내려가는
   캐스케이드다(RemoteSource와 동일 원리, 상세 [TRANSPORT.md](./TRANSPORT.md)). 직접
   비-200(쿼터 등)은 릴레이하지 않는다. 복제본
-  op(replica_*)는 상호 호스팅이라 타 사용자 홀더로의 릴레이도 허용되며, 릴레이 payload에
-  소유자 auth_token을 실어 홀더가 요청자=소유자를 도출(/auth/verify same_user=False)해
-  ParityStore 인가에 사용한다. 파일 데이터 op는 같은 사용자 디바이스 간만 릴레이한다.
+  op(replica_*)는 상호 호스팅이라 타 사용자 홀더로의 릴레이도 허용된다. 직접 TCP/UDP는
+  Peer_Token(`hd`=홀더, scope `replica_store`/`replica_fetch`, 삭제는 chunk 바인딩)으로 요청자=
+  소유자를 도출하고, 릴레이는 서버가 인증해 주입한 `requester_user_id` 를 쓴다(payload에 토큰
+  없음). 어느 쪽이든 소유자 인가는 ParityStore가 청크 단위로 집행한다. 파일 데이터 op는 같은
+  사용자 디바이스 간만 릴레이한다.
 - restore: 서버에서 청크 목록 조회 → 청크별 온라인·도달 가능한 홀더에서 fetch(스웜,
   직접→릴레이) → 받은 조각이 청크 표현이면 청크별로 복호화 검증 후 그대로 되돌려 기록,
   레거시 blob이면 이어붙여 단일 블록으로 기록. 어느 경우든 재암호화하지 않으므로 at-rest

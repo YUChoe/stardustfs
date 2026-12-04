@@ -210,15 +210,18 @@ def _build_parity_store(
 async def startup_v2(config: dict, config_path: str) -> None:
     """v2 설정 기반 MVP2 초기화 흐름.
 
-    순서: (1) 설정 로드 → (2) 인증 → (3) key_file 복원 (필요 시)
-    → (4) 로컬 스토리지 초기화 → (5) 디바이스 등록
+    순서: (1) 설정 로드 → (2) 인증(기기 토큰, v1 저장소는 자동 이행) → (3) key_file 확인
+    → (4) 로컬 스토리지 초기화 → (5) 디바이스 확인(등록은 enroll 로 이미 끝남)
     → (6) 메타데이터 동기화 → (7) P2P 서버 시작 → (8) 상주 루프(daemon.serve)
 
+    키는 등록 시 한 번만 결정한다. 기동 때 키를 생성·백업·자동 복원하지 않으며, key_file이
+    없으면 "키 복원 필요" 상태를 기록한다.
     인증 실패 시 오프라인 모드 (key_file이 로컬에 있어야 동작 가능).
     메타데이터 동기화 실패 시 로컬 DB만 사용.
     server 섹션 없으면 오프라인 전용 모드.
     설정/스토리지 초기화 실패 시 종료.
     """
+    from stardustlib import client_state
     from stardustlib.config_loader import ConfigLoader
     from stardustlib.exceptions import AuthenticationError, KeyMismatchError
 
@@ -259,18 +262,25 @@ async def startup_v2(config: dict, config_path: str) -> None:
         await daemon.serve(config["metadata_db"], _cleanup)
         return
 
-    # (2) 인증 — 저장된 토큰 사용(비밀번호 미사용). 토큰 없거나 무효면 오프라인 모드.
+    # (2) 인증 — 저장된 기기 토큰 사용(계정 비밀번호 없음). v1 저장소는 한 번 자동 이행한다.
+    # 토큰 없거나 무효(재등록 필요)면 오프라인 모드.
     from stardustlib.auth_client import AuthClient
     from stardustlib.credential_store import CredentialStore
+    from stardustlib.enrollment import migrate_if_needed
 
     credential_store = CredentialStore(config["metadata_db"])  # type: ignore[index]
     auth_client = AuthClient(server_url, credential_store=credential_store)
     offline_mode = False
 
-    if not auth_client.load_from_store():
+    loaded = auth_client.load_from_store()
+    if not loaded and auth_client.has_legacy_credentials:
+        loaded = await migrate_if_needed(
+            auth_client, config, config.get("key_file")  # type: ignore[attr-defined]
+        )
+    if not loaded:
         logger.warning(
-            "저장된 자격증명이 없습니다. 'stardustfs login' 후 daemon을 "
-            "실행하세요. 오프라인 모드로 시작합니다."
+            "기기 등록이 필요합니다. 'stardustfs enroll --code XXXX-XXXX' 로 "
+            "등록한 뒤 daemon을 실행하세요. 오프라인 모드로 시작합니다."
         )
         offline_mode = True
     else:
@@ -285,15 +295,20 @@ async def startup_v2(config: dict, config_path: str) -> None:
             logger.warning("토큰 확인 중 예외(%s), 오프라인 모드로 전환.", e)
             offline_mode = True
 
-    # (3) key_file 복원 (필요 시)
+    # (3) key_file 확인 — 기동 때 키를 생성·복원·백업하지 않는다(등록 시 한 번만 결정).
+    # 없으면 "키 복원 필요" 상태를 기록한다(아래 _build_core 가 오류로 종료).
     key_file_path = config.get("key_file")  # type: ignore[attr-defined]
-    if not offline_mode and key_file_path:
-        from pathlib import Path
-        if not Path(key_file_path).exists():
-            await _restore_key_from_server(auth_client, key_file_path, logger)
-
-    # (3-b) 최초 디바이스: key_file 생성 직후 서버에 백업 업로드
-    # (로컬 스토리지 초기화 후 수행 — 아래에서 처리)
+    if key_file_path and not os.path.exists(key_file_path):
+        client_state.set_state(
+            config["metadata_db"], client_state.KEY, "missing",  # type: ignore[index]
+            "key_file not found",
+        )
+        logger.error(
+            "키 파일이 없습니다(%s) — 키 복원 필요: 'stardustfs key restore' "
+            "를 실행하세요. 온라인 동기화를 하지 않습니다.", key_file_path,
+        )
+    else:
+        client_state.set_state(config["metadata_db"], client_state.KEY, None)  # type: ignore[index]
 
     # (4) 로컬 스토리지 초기화
     try:
@@ -365,11 +380,7 @@ async def startup_v2(config: dict, config_path: str) -> None:
         await daemon.serve(config["metadata_db"], _cleanup)
         return
 
-    # (4-a) 최초 디바이스: key 백업 업로드 (서버에 백업이 없으면)
-    if key_file_path:
-        await _backup_key_to_server(auth_client, key_file_path, logger)
-
-    # (5) 디바이스 등록
+    # (5) 디바이스 확인 — 등록은 enroll 로 끝났다. device_id 는 자격증명에서 읽는다.
     from stardustlib.device_manager import DeviceManager
     from stardustlib.exceptions import DeviceRegistrationError
 
@@ -382,7 +393,7 @@ async def startup_v2(config: dict, config_path: str) -> None:
     try:
         await device_mgr.register()
     except DeviceRegistrationError as e:
-        logger.warning("디바이스 등록 실패, 오프라인 모드로 전환: %s", e)
+        logger.warning("디바이스 확인 실패, 오프라인 모드로 전환: %s", e)
 
         async def _cleanup() -> None:
             await auth_client.close()
@@ -483,38 +494,9 @@ async def startup_v2(config: dict, config_path: str) -> None:
         if not reconciled:
             await sync_client.initial_sync()
     except KeyMismatchError as e:
-        logger.warning("key 불일치 감지: %s", e)
-        logger.info("서버에서 올바른 key를 복원합니다...")
-        # key 복원 시도
-        try:
-            await _restore_key_from_server(auth_client, key_file_path, logger)
-            # key_file 교체 후 로컬 스토리지 재초기화
-            logger.info("key 복원 완료, 로컬 스토리지 재초기화...")
-            storage_pool.close_local_sources()
-            metadata_store.close()
-            storage_pool, metadata_store, encryption_engine, db_key = (
-                _build_core(config)
-            )
-            # device_id, remote 소스 재주입 (storage_pool가 교체되었으므로)
-            storage_pool.device_id = device_mgr.device_id
-            _mount_remote_sources(
-                config, storage_pool, auth_client, server_url,
-                my_devices=my_devices, self_device_id=device_mgr.device_id,
-            )
-            # SyncClient 재생성
-            conflict_resolver = ConflictResolver(metadata_store, device_name)
-            sync_client = SyncClient(
-                auth_client, server_url, metadata_store,
-                conflict_resolver, interval_seconds,
-                encryption_key=db_key,
-                storage_pool=storage_pool,
-            )
-            await sync_client.initial_sync()
-            logger.info("key 복원 후 메타데이터 동기화 성공")
-        except Exception as restore_err:
-            logger.error(
-                "key 복원 실패, 로컬 DB만 사용: %s", restore_err
-            )
+        # 로컬 키를 덮어쓰지 않는다. 동기화는 중단되고(SyncClient가 상태 파일에 기록)
+        # 사용자가 'stardustfs key restore --replace' 로 명시적으로 복구해야 한다.
+        logger.error("key 불일치 감지, 동기화를 중단합니다(로컬 키 보존): %s", e)
     except Exception as e:
         logger.warning(
             "메타데이터 동기화 실패, 로컬 DB만 사용: %s", e
@@ -1000,137 +982,6 @@ def _build_core(config: dict, *, read_only: bool = False) -> tuple:
 
     logger.info("로컬 스토리지 초기화 완료")
     return storage_pool, metadata_store, encryption_engine, db_key
-
-
-async def _restore_key_from_server(
-    auth_client, key_file_path: str, logger
-) -> None:
-    """서버에서 암호화된 key blob을 다운로드하여 로컬에 key_file을 복원한다.
-
-    환경변수 STARDUST_KEY_PASSWORD로 복호화한다.
-    실패 시 예외를 발생시킨다 (graceful skip 하지 않음).
-    """
-    from pathlib import Path
-
-    import httpx
-
-    from stardustlib.exceptions import KeyNotFoundError
-    from stardustlib.key_backup_engine import KeyBackupEngine
-
-    # key_password: 자격증명 저장소(login 시 보관) 우선, 없으면 환경변수(마이그레이션)
-    key_password = getattr(auth_client, "key_password", None) or os.environ.get(
-        "STARDUST_KEY_PASSWORD", ""
-    )
-    if not key_password:
-        raise RuntimeError(
-            "key_file이 존재하지 않고 key 백업 암호도 없습니다. "
-            "'stardustfs login --key-password ...'로 저장하거나 "
-            "STARDUST_KEY_PASSWORD를 설정한 뒤 다시 실행하세요."
-        )
-
-    logger.info("key_file 미존재, 서버에서 key 백업 다운로드 시도...")
-
-    token = await auth_client.get_valid_token()
-    server_url = auth_client._server_url
-
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        response = await client.get(
-            f"{server_url}/sync/key",
-            headers={"Authorization": f"Bearer {token}"},
-        )
-
-    if response.status_code == 404:
-        raise KeyNotFoundError(
-            "서버에 key 백업이 존재하지 않습니다. "
-            "최초 디바이스에서 먼저 key를 백업해야 합니다."
-        )
-
-    if response.status_code >= 400:
-        raise RuntimeError(
-            f"서버에서 key 다운로드 실패: HTTP {response.status_code}"
-        )
-
-    encrypted_blob = response.content
-    engine = KeyBackupEngine()
-    master_key = engine.decrypt_from_backup(encrypted_blob, key_password)
-
-    # key_file 저장
-    key_path = Path(key_file_path)
-    key_path.parent.mkdir(parents=True, exist_ok=True)
-    key_path.write_bytes(master_key)
-    logger.info("key_file 복원 완료: %s", key_file_path)
-
-
-async def _backup_key_to_server(
-    auth_client, key_file_path: str, logger
-) -> None:
-    """최초 디바이스에서 key_file을 서버에 백업한다.
-
-    서버에 이미 key가 존재하면 덮어쓰지 않는다.
-    환경변수 STARDUST_KEY_PASSWORD로 암호화한다.
-
-    서버 도달 불가·인증 실패는 경고만 남기고 넘어간다(best-effort). key 백업은
-    부팅 필수 단계가 아니고 다음 기동에서 재시도되므로, 여기서 예외를 올리면
-    서버가 응답하지 않는 동안 daemon이 아예 뜨지 못한다.
-    """
-    from pathlib import Path
-
-    import httpx
-
-    from stardustlib.exceptions import AuthenticationError
-    from stardustlib.key_backup_engine import KeyBackupEngine
-
-    # key_password: 자격증명 저장소 우선, 없으면 환경변수(마이그레이션)
-    key_password = getattr(auth_client, "key_password", None) or os.environ.get(
-        "STARDUST_KEY_PASSWORD", ""
-    )
-    if not key_password:
-        logger.warning(
-            "key 백업 암호 미설정, key 백업 건너뜀. 'stardustfs login "
-            "--key-password ...'로 저장하면 다른 디바이스에서 복원할 수 있습니다."
-        )
-        return
-
-    # 서버에 이미 key가 존재하는지 확인
-    try:
-        token = await auth_client.get_valid_token()
-        server_url = auth_client._server_url
-
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            check_resp = await client.get(
-                f"{server_url}/sync/key",
-                headers={"Authorization": f"Bearer {token}"},
-            )
-    except (httpx.HTTPError, AuthenticationError) as e:
-        logger.warning("key 백업 확인 실패, 건너뜀(다음 기동에 재시도): %s", e)
-        return
-
-    if check_resp.status_code == 200:
-        logger.info("서버에 key 백업이 이미 존재, 덮어쓰지 않음")
-        return
-
-    # 서버에 key가 없으면 업로드
-    master_key = Path(key_file_path).read_bytes()
-    engine = KeyBackupEngine()
-    encrypted_blob = engine.encrypt_for_backup(master_key, key_password)
-
-    try:
-        token = await auth_client.get_valid_token()
-
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.put(
-                f"{server_url}/sync/key",
-                headers={"Authorization": f"Bearer {token}"},
-                content=encrypted_blob,
-            )
-    except (httpx.HTTPError, AuthenticationError) as e:
-        logger.warning("key 백업 업로드 실패, 건너뜀(다음 기동에 재시도): %s", e)
-        return
-
-    if response.status_code < 400:
-        logger.info("key 백업 업로드 완료")
-    else:
-        logger.error("key 백업 업로드 실패: HTTP %d", response.status_code)
 
 
 if __name__ == "__main__":

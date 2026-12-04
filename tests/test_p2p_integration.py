@@ -26,6 +26,7 @@ from aiohttp import web
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from tests import peer_mock
 from stardustlib.auth_client import AuthClient
 from stardustlib.storage_pool import StoragePool
 from stardustlib.metadata_store import MetadataStore
@@ -73,6 +74,7 @@ class _MockCentralServer:
     async def start(self) -> None:
         app = web.Application()
         app.router.add_post("/auth/verify", self._handle_verify)
+        app.router.add_post("/auth/peer-token", self._handle_peer_token)
         app.router.add_get("/routing/{device_id}", self._handle_routing)
         self._runner = web.AppRunner(app)
         await self._runner.setup()
@@ -86,10 +88,12 @@ class _MockCentralServer:
 
     async def _handle_verify(self, request: web.Request) -> web.Response:
         body = await request.json()
-        token = body.get("token")
-        if token == _VALID_TOKEN:
-            return web.json_response({"valid": True, "user_id": _USER_ID})
-        return web.json_response({"valid": False})
+        return web.json_response(
+            peer_mock.verify_result(body.get("token"), {_VALID_TOKEN: _USER_ID})
+        )
+
+    async def _handle_peer_token(self, request: web.Request) -> web.Response:
+        return await peer_mock.issue_peer_token(request, {_VALID_TOKEN: _USER_ID})
 
     async def _handle_routing(self, request: web.Request) -> web.Response:
         return web.json_response({
@@ -122,7 +126,9 @@ async def p2p_env():
 
     # P2P 서버 측 AuthClient (user_id 일치 확인용)
     server_auth = _FakeAuthClient(central.url, _VALID_TOKEN, _USER_ID)
-    p2p_server = P2PServer(storage_pool, server_auth, p2p_port, central.url)
+    p2p_server = P2PServer(
+        storage_pool, server_auth, p2p_port, central.url, device_id="device-xyz"
+    )
     await p2p_server.start()
 
     # 요청자 측 RemoteSource

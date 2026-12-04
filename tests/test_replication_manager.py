@@ -328,11 +328,33 @@ def test_ensure_replicas_unrecoverable_when_no_online_source(key):
     assert meta.status["/f"] == "pending"
 
 
-def _bare_manager(key):
+class _StubPeerTokens:
+    """피어 토큰 발급 스텁(발급/캐시 자체는 test_peer_token.py에서 검증)."""
+
+    def __init__(self, token: str | None = "peer-tok") -> None:
+        self.token = token
+        self.requests: list[tuple] = []
+        self.invalidated: list[str] = []
+
+    async def get(self, holder, scope, chunk_id=None):
+        from stardustlib.peer_token import PeerTokenError
+
+        self.requests.append((holder, tuple(scope)))
+        if self.token is None:
+            raise PeerTokenError("unavailable")
+        return self.token
+
+    def invalidate(self, holder=None):
+        self.invalidated.append(holder)
+
+
+def _bare_manager(key, peer_token: str | None = "peer-tok"):
     storage_pool = _FakeStoragePool(key)
-    return ReplicationManager(
+    mgr = ReplicationManager(
         _FakeAuth(), "http://server", _FakeMeta(set()), storage_pool, target_copies=2
     )
+    mgr._peer_tokens = _StubPeerTokens(peer_token)
+    return mgr
 
 
 @pytest.mark.asyncio
@@ -353,9 +375,9 @@ async def test_holder_store_relay_fallback_on_connect_error(key):
     mgr._relay_op = fake_relay
     ok, _source = await mgr._holder_store("devX", "1.2.3.4:9090", "c1", b"cipher", "tok")
     assert ok is True
-    # 교차 사용자 홀더 인가용 소유자 토큰이 릴레이 payload에 포함돼야 한다
+    # 릴레이 payload에는 토큰이 없다(서버가 요청자 신원을 주입한다).
     assert seen == {"device_id": "devX", "op": "replica_store",
-                    "chunk": "c1", "token": "tok"}
+                    "chunk": "c1", "token": None}
 
 
 @pytest.mark.asyncio
@@ -375,7 +397,7 @@ async def test_holder_fetch_relay_fallback_on_connect_error(key):
     mgr._relay_op = fake_relay
     data = await mgr._holder_fetch("devX", "1.2.3.4:9090", "c1", "tok")
     assert data == b"cipher"
-    assert captured["token"] == "tok"  # 릴레이 payload에 소유자 토큰 포함
+    assert captured["token"] is None  # 릴레이 payload에는 토큰이 없다
 
 
 @pytest.mark.asyncio
@@ -422,7 +444,8 @@ async def test_holder_store_udp_before_relay(key):
     mgr._relay_op = fake_relay
     ok, _source = await mgr._holder_store("devX", "1.2.3.4:9090", "c1", b"cipher", "tok")
     assert ok is True
-    assert seen == {"device_id": "devX", "op": "replica_store", "token": "tok"}
+    # UDP payload에는 계정 토큰("tok")이 아니라 holder·scope 제한 피어 토큰이 실린다.
+    assert seen == {"device_id": "devX", "op": "replica_store", "token": "peer-tok"}
     assert "relay" not in seen  # UDP 성공 → 릴레이 미사용
 
 
@@ -1444,3 +1467,75 @@ def test_manifest_result_matches_per_chunk_path(key):
     assert results[0].chunk_count == results[1].chunk_count
     assert results[0].copies_per_chunk == results[1].copies_per_chunk
     assert results[0].devices_per_chunk == results[1].devices_per_chunk
+
+@pytest.mark.asyncio
+async def test_direct_tcp_sends_peer_token_not_account_token(key):
+    """직접 TCP 요청 본문은 계정 토큰이 아니라 (holder, replica scope) 피어 토큰을 싣는다."""
+    mgr = _bare_manager(key)
+    sent = {}
+
+    class _Resp:
+        status_code = 200
+
+        def json(self):
+            return {"source_id": "s1"}
+
+    async def post(url, json=None, timeout=None, **k):
+        sent["url"] = url
+        sent["body"] = json
+        return _Resp()
+
+    mgr._client.post = post
+    ok, source = await mgr._holder_store(
+        "devX", "127.0.0.1:9090", "c1", b"cipher", "ACCOUNT-TOKEN"
+    )
+    assert ok is True and source == "s1"
+    assert sent["body"]["auth_token"] == "peer-tok"
+    assert "ACCOUNT-TOKEN" not in str(sent["body"])
+    assert mgr._peer_tokens.requests == [
+        ("devX", ("replica_store", "replica_fetch"))
+    ]
+
+
+@pytest.mark.asyncio
+async def test_peer_token_unavailable_skips_direct_and_udp_uses_relay(key):
+    """피어 토큰을 못 받으면 직접 TCP/UDP는 건너뛰고 릴레이(토큰 없음)만 시도한다."""
+    mgr = _bare_manager(key, peer_token=None)
+    calls = {"direct": 0, "udp": 0, "relay": []}
+
+    async def post(*a, **k):
+        calls["direct"] += 1
+        raise AssertionError("직접 요청을 보내면 안 된다")
+
+    async def udp(device_id, op, payload):
+        calls["udp"] += 1
+        return (200, {})
+
+    async def fake_relay(device_id, op, payload):
+        calls["relay"].append(payload)
+        return {"bytes_written": 1}
+
+    mgr._client.post = post
+    mgr.set_udp_transport(udp)
+    mgr._relay_op = fake_relay
+    ok, _ = await mgr._holder_store("devX", "127.0.0.1:9090", "c1", b"x", "tok")
+    assert ok is True
+    assert calls["direct"] == 0 and calls["udp"] == 0
+    assert "auth_token" not in calls["relay"][0]
+
+
+@pytest.mark.asyncio
+async def test_holder_rejection_invalidates_peer_token_cache(key):
+    """홀더가 401/403으로 거부하면 그 홀더의 캐시된 피어 토큰을 버린다."""
+    mgr = _bare_manager(key)
+
+    class _Resp:
+        status_code = 403
+
+    async def post(*a, **k):
+        return _Resp()
+
+    mgr._client.post = post
+    ok, _ = await mgr._holder_store("devX", "127.0.0.1:9090", "c1", b"x", "tok")
+    assert ok is False
+    assert mgr._peer_tokens.invalidated == ["devX"]

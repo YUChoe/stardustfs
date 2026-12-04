@@ -127,19 +127,62 @@ def test_source_add_remove(tmp_path):
 
 
 def test_is_logged_in_reflects_credential_store(tmp_path):
+    """등록된 기기 토큰이 있을 때만 True. 재등록 필요 상태/빈 파일은 False."""
     import os as _os
+
+    from stardustlib import client_state
 
     base = tmp_path / "li"
     cfg_path = actions.create_config(
         str(base), "https://s.example", "dev", generate_key=True
     )
     assert actions.is_logged_in(cfg_path) is False
-    # 자격증명 저장소 파일이 생기면 True
     cred = _os.path.join(str(base), "metadata.db.credentials.json")
+    db = _os.path.join(str(base), "metadata.db")
+
     with open(cred, "w", encoding="utf-8") as f:
         f.write("{}")
-    assert actions.is_logged_in(cfg_path) is True
+    assert actions.is_logged_in(cfg_path) is False  # 토큰 없음
 
+    with open(cred, "w", encoding="utf-8") as f:
+        json.dump({
+            "version": 2, "device_id": "dev-1", "device_name": "pc-1",
+            "access_token": "a", "refresh_token": "r",
+        }, f)
+    assert actions.is_logged_in(cfg_path) is True
+    assert actions.account_label(cfg_path) == "pc-1"
+
+    client_state.set_state(db, client_state.ENROLLMENT, "required", "device_revoked")
+    assert actions.is_logged_in(cfg_path) is False  # 폐기됨 → 재등록 필요
+
+
+def test_client_problems_reports_each_state(tmp_path):
+    from stardustlib import client_state
+
+    base = tmp_path / "cp"
+    cfg_path = actions.create_config(str(base), "", "dev", generate_key=True)
+    db = str(base / "metadata.db")
+    assert actions.client_problems(cfg_path) == []
+    client_state.set_state(db, client_state.ENROLLMENT, "required", "x")
+    client_state.set_state(db, client_state.KEY, "mismatch", "x")
+    client_state.set_state(db, client_state.SYNC, "precondition_required", "x")
+    assert actions.client_problems(cfg_path) == [
+        "enrollment_required", "key_mismatch", "sync_rejected",
+    ]
+    client_state.set_state(db, client_state.KEY, "missing", "x")
+    assert "key_missing" in actions.client_problems(cfg_path)
+    assert actions.client_problems(None) == []
+
+
+def test_create_config_does_not_generate_key_when_server_given(tmp_path):
+    """서버가 있으면 키는 등록 때 서버 응답으로 결정한다(GUI에서 고르지 않음)."""
+    import os as _os
+
+    online = actions.create_config(str(tmp_path / "on"), "https://s.example", "d")
+    offline = actions.create_config(str(tmp_path / "off"), "", "d")
+    assert not _os.path.exists(str(tmp_path / "on" / "master.key"))
+    assert _os.path.exists(str(tmp_path / "off" / "master.key"))
+    assert online and offline
 
 def test_daemon_status_not_running(tmp_path):
     cfg = tmp_path / "config.json"

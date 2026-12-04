@@ -55,8 +55,8 @@ class FilesPanelMixin:
         pframe.pack(fill="x")
 
         # 계정: 상태에 따라 라벨·동작이 바뀌는 버튼 하나만 둔다.
-        self.account_btn = ttk.Button(pframe, text=t["login"],
-                                      command=self._login)
+        self.account_btn = ttk.Button(pframe, text=t["enroll"],
+                                      command=self._enroll)
         self.account_btn.pack(side="right")
         self.account_label = ttk.Label(
             pframe, text="",

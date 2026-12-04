@@ -14,6 +14,7 @@ import httpx
 from aiohttp import web
 
 from stardustlib.auth_client import AuthClient
+from stardustlib.peer_auth import PeerAuthorizer
 from stardustlib.storage_pool import InsufficientStorageError, StoragePool
 from stardustlib.parity_store import ParityStore, QuotaExceededError
 
@@ -35,11 +36,19 @@ class P2PServer:
         port: int,
         server_url: str,
         parity_store: ParityStore | None = None,
+        device_id: str | None = None,
     ) -> None:
         self._storage_pool = storage_pool
         self._auth_client = auth_client
         self._port = port
         self._server_url = server_url.rstrip("/")
+        # 이 기기의 device_id. 미지정이면 auth_client(등록된 기기 토큰)의 값을 쓴다.
+        self._device_id = device_id
+        # 직접 TCP/UDP 요청의 Peer_Token 인가(holder·scope·chunk 검증 + 결과 캐시)
+        self._peer_auth = PeerAuthorizer(
+            self._server_url, self._own_device_id,
+            lambda: self._auth_client.user_id,
+        )
         # 호스트 역할: 타 사용자 청크 암호문 보관소(없으면 replica op 비활성)
         self._parity_store = parity_store
         # 같은 사용자의 다른 device가 보낸 백업 위임을 처리할 콜백.
@@ -48,6 +57,14 @@ class P2PServer:
         self._app: web.Application | None = None
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
+
+    def _own_device_id(self) -> str | None:
+        """Peer_Token의 holder 검증에 쓰는 이 기기의 device_id."""
+        return self._device_id or getattr(self._auth_client, "device_id", None)
+
+    def set_device_id(self, device_id: str | None) -> None:
+        """device_id를 명시 주입한다(등록 확인 후)."""
+        self._device_id = device_id
 
     @property
     def _source_root(self) -> str:
@@ -226,7 +243,7 @@ class P2PServer:
 
     async def handle_replica_store(self, request: web.Request) -> web.Response:
         """POST /p2p/replica_store: 타 사용자 청크 암호문 보관."""
-        result = await self._parse_and_verify_any_user(request)
+        result = await self._parse_and_verify_any_user(request, "replica_store")
         if isinstance(result, web.Response):
             return result
         body, requester = result
@@ -235,7 +252,7 @@ class P2PServer:
 
     async def handle_replica_fetch(self, request: web.Request) -> web.Response:
         """POST /p2p/replica_fetch: 보관 중인 청크를 소유자에게 반환."""
-        result = await self._parse_and_verify_any_user(request)
+        result = await self._parse_and_verify_any_user(request, "replica_fetch")
         if isinstance(result, web.Response):
             return result
         body, requester = result
@@ -244,27 +261,28 @@ class P2PServer:
 
     async def handle_replica_delete(self, request: web.Request) -> web.Response:
         """POST /p2p/replica_delete: 보관 중인 청크를 소유자 요청으로 삭제."""
-        result = await self._parse_and_verify_any_user(request)
+        result = await self._parse_and_verify_any_user(request, "replica_delete")
         if isinstance(result, web.Response):
             return result
         body, requester = result
         status, res = self._op_replica_delete(body, requester)
         return web.json_response(res, status=status)
 
-    # --- 작업 디스패치 (릴레이 워커가 인증 없이 직접 호출) ---
+    # --- 작업 디스패치 (릴레이/홀펀칭 수신) ---
 
-    def dispatch(self, op: str, payload: dict) -> tuple[int, dict]:
+    def dispatch(
+        self, op: str, payload: dict, requester_user_id: str | None = None
+    ) -> tuple[int, dict]:
         """op 이름으로 작업 로직을 실행하고 (status, result)를 반환한다.
 
-        릴레이 워커가 사용한다. 인가는 중앙 서버(릴레이)가 user_id 일치로
-        이미 보장하므로 여기서는 토큰 검증을 하지 않는다.
-        share_token이 payload에 있어도 dispatch 경로에서는 무시한다(릴레이는
-        같은 유저 디바이스 간만 허용되므로 공유 토큰 경로가 필요 없음).
+        릴레이 워커가 사용한다. 인가는 중앙 서버(릴레이)가 인증한 요청자 신원으로
+        이미 이뤄졌으므로 여기서는 토큰을 검증하지 않는다. 복제본 op의 요청자는
+        서버가 주입한 ``requester_user_id`` (ParityStore가 청크 단위로 소유자=요청자
+        인가를 집행)이며, 지정이 없으면 로컬 사용자로 본다(같은 사용자 경로).
+        share_token이 payload에 있어도 dispatch 경로에서는 무시한다.
         """
-        # 패리티(복제본) op: 릴레이는 같은 user 간만 중개하므로 요청자=로컬 user.
-        # 소유자=요청자 인가는 ParityStore가 청크 단위로 집행한다.
         if op in ("replica_store", "replica_fetch", "replica_delete"):
-            requester = self._auth_client.user_id
+            requester = requester_user_id or self._auth_client.user_id
             replica_map = {
                 "replica_store": self._op_replica_store,
                 "replica_fetch": self._op_replica_fetch,
@@ -298,61 +316,51 @@ class P2PServer:
             logger.error("Relay dispatch op=%s 실패: %s", op, e, exc_info=True)
             return 500, {"error": "Internal error"}
 
-    async def dispatch_async(self, op: str, payload: dict) -> tuple[int, dict]:
+    async def dispatch_async(
+        self, op: str, payload: dict, requester_user_id: str | None = None,
+        *, via_relay: bool = False,
+    ) -> tuple[int, dict]:
         """릴레이/홀펀칭(UDP) 수신 op 디스패치.
 
-        UDP·릴레이는 서버 게이트가 없거나(UDP) 같은-user 보장만 하므로, 여기서 payload의
-        auth_token을 중앙 서버에 검증한다.
-        - 복제본 op(replica_*): same_user=False로 요청자(=소유자) 도출 → ParityStore가
-          청크 단위 소유자 인가. 없음/무효면 401.
-        - 파일 op(read/write/list 등): 토큰 user_id가 로컬 user_id와 일치해야 한다
-          (same_user). 없음 401, 타 user 403. 임의 피어의 read/write를 막는다.
+        - 릴레이(``via_relay=True``): 서버가 인증해 주입한 ``requester_user_id`` 를 쓴다.
+          payload 토큰은 검증하지 않는다. 요청자 신원이 없으면 401. 복제본 op는
+          요청자(=소유자)를 ParityStore에 넘기고, 파일 op는 요청자가 로컬 사용자와
+          같아야 한다(서버가 같은 사용자만 중계하지만 방어적으로 확인).
+        - UDP(기본): payload의 Peer_Token을 ``_authorize_peer`` 로 검증한다. 호출자가
+          넘긴 ``requester_user_id`` 는 신뢰하지 않는다.
         """
         replica_map = {
             "replica_store": self._op_replica_store,
             "replica_fetch": self._op_replica_fetch,
             "replica_delete": self._op_replica_delete,
         }
-        requester = await self._resolve_token_user(payload.get("auth_token"))
-        handler = replica_map.get(op)
-        if handler is not None:
-            if requester is None:
-                return 401, {"error": "Invalid or missing auth_token"}
+        is_replica = op in replica_map
+        if via_relay:
+            if not requester_user_id:
+                return 401, {"error": "Missing relay requester identity"}
+            requester = requester_user_id
+        else:
+            # replica 는 타 사용자 요청이 정당하므로 user 일치를 요구하지 않는다.
+            status, data = await self._peer_auth.authorize(
+                payload.get("auth_token"), op, payload.get("chunk_id"),
+                same_user=not is_replica,
+            )
+            if status != 200:
+                return status, data
+            requester = data.get("user_id")
+            if not requester:
+                return 401, {"error": "Invalid token (no user_id)"}
+
+        if is_replica:
             try:
-                return handler(payload, requester)
+                return replica_map[op](payload, requester)
             except Exception as e:  # noqa: BLE001
                 logger.error("replica op=%s 실패: %s", op, e, exc_info=True)
                 return 500, {"error": "Internal error"}
-        # 파일 op: 같은 사용자 토큰 필수(서버 게이트 부재 보완)
-        if requester is None:
-            return 401, {"error": "Invalid or missing auth_token"}
+        # 파일 op: 같은 사용자만
         if requester != self._auth_client.user_id:
             return 403, {"error": "User ID mismatch"}
         return self.dispatch(op, payload)
-
-    async def _resolve_token_user(self, token: str | None) -> str | None:
-        """auth_token을 /auth/verify로 검증해 user_id를 반환한다(무효/없음/도달불가면 None).
-
-        교차 사용자 복제본 op의 요청자(=소유자) 신원 도출용. user_id 일치는 요구하지
-        않는다(소유자=요청자 인가는 ParityStore가 청크 단위로 집행).
-        """
-        if not token:
-            return None
-        try:
-            async with httpx.AsyncClient(timeout=AUTH_VERIFY_TIMEOUT) as client:
-                resp = await client.post(
-                    f"{self._server_url}/auth/verify", json={"token": token}
-                )
-        except (httpx.TimeoutException, httpx.ConnectError) as e:
-            logger.warning("토큰 검증 실패(서버 도달 불가): %s", e)
-            return None
-        if resp.status_code != 200:
-            return None
-        data = resp.json()
-        if not data.get("valid"):
-            return None
-        return data.get("user_id")
-
     # --- 작업 로직 (handle_* 와 dispatch 가 공유) ---
 
     def _op_read(self, body: dict) -> tuple[int, dict]:
@@ -640,7 +648,8 @@ class P2PServer:
     ) -> dict | web.Response:
         """요청 본문을 파싱하고 인가를 검증한다.
 
-        기본 인가: auth_token JWT를 중앙 서버에 위임 검증 + user_id 일치 확인.
+        기본 인가: auth_token(Peer_Token, scope "file")을 중앙 서버에 위임 검증 +
+        holder가 이 기기인지 + user_id 일치 확인(``PeerAuthorizer``).
         allow_share_token=True이고 요청에 share_token이 있으면, user_id 일치
         검증 대신 중앙 서버에 공유 토큰을 검증 위임한다 (요청 physical_path가
         토큰에 묶인 경로와 일치해야 함).
@@ -665,23 +674,22 @@ class P2PServer:
                 return verify_result
             return body
 
-        auth_token = body.get("auth_token")
-        if not auth_token:
-            return web.json_response(
-                {"error": "Missing auth_token"}, status=401
-            )
-
-        # 중앙 서버에 토큰 검증 위임
-        verify_result = await self._verify_token(auth_token)
-        if isinstance(verify_result, web.Response):
-            return verify_result
+        # Peer_Token 검증: holder == 이 기기, scope "file", user_id == 로컬 사용자
+        status, data = await self._peer_auth.authorize(
+            body.get("auth_token"), "file"
+        )
+        if status != 200:
+            return web.json_response(data, status=status)
 
         return body
 
     async def _parse_and_verify_any_user(
-        self, request: web.Request
+        self, request: web.Request, op: str
     ) -> tuple[dict, str] | web.Response:
-        """패리티 op용: 토큰을 검증하되 user_id 일치는 요구하지 않는다.
+        """패리티 op용: 피어 토큰을 검증하되 user_id 일치는 요구하지 않는다.
+
+        holder가 이 기기이고 scope가 ``op``(replica_*)를 허용해야 하며, replica_delete는
+        토큰의 chunk_id가 요청 chunk_id와 같아야 한다.
 
         호스트는 타 사용자의 청크를 보관하므로 요청자가 로컬 사용자와 달라도
         된다. 소유자=요청자 인가는 ParityStore가 청크 단위로 집행한다.
@@ -691,13 +699,12 @@ class P2PServer:
             body = await request.json()
         except Exception:
             return web.json_response({"error": "Invalid JSON body"}, status=400)
-        auth_token = body.get("auth_token")
-        if not auth_token:
-            return web.json_response({"error": "Missing auth_token"}, status=401)
-        verify_result = await self._verify_token(auth_token, same_user=False)
-        if isinstance(verify_result, web.Response):
-            return verify_result
-        requester = verify_result.get("user_id")
+        status, data = await self._peer_auth.authorize(
+            body.get("auth_token"), op, body.get("chunk_id"), same_user=False
+        )
+        if status != 200:
+            return web.json_response(data, status=status)
+        requester = data.get("user_id")
         if not requester:
             return web.json_response(
                 {"error": "Invalid token (no user_id)"}, status=401
@@ -745,53 +752,6 @@ class P2PServer:
             return web.json_response(
                 {"error": "Invalid or expired share token"}, status=401
             )
-
-        return data
-
-    async def _verify_token(
-        self, token: str, same_user: bool = True
-    ) -> dict | web.Response:
-        """중앙 서버 POST /auth/verify로 토큰을 검증한다.
-
-        same_user=True(기본)이면 토큰의 user_id가 로컬 사용자와 일치해야 한다.
-        패리티 op처럼 타 사용자 접근이 정당한 경우 same_user=False로 호출한다.
-        성공 시 검증 결과 dict, 실패 시 에러 Response를 반환.
-        """
-        try:
-            async with httpx.AsyncClient(
-                timeout=AUTH_VERIFY_TIMEOUT
-            ) as client:
-                resp = await client.post(
-                    f"{self._server_url}/auth/verify",
-                    json={"token": token},
-                )
-        except (httpx.TimeoutException, httpx.ConnectError) as e:
-            logger.warning(
-                "Auth verification failed (server unreachable): %s", e
-            )
-            return web.json_response(
-                {"error": "Auth service unavailable"}, status=503
-            )
-
-        if resp.status_code != 200:
-            return web.json_response(
-                {"error": "Invalid or expired token"}, status=401
-            )
-
-        data = resp.json()
-        if not data.get("valid"):
-            return web.json_response(
-                {"error": "Invalid or expired token"}, status=401
-            )
-
-        # user_id 일치 확인 (패리티 op 등 교차 사용자 접근에서는 생략)
-        if same_user:
-            remote_user_id = data.get("user_id")
-            local_user_id = self._auth_client.user_id
-            if remote_user_id != local_user_id:
-                return web.json_response(
-                    {"error": "User ID mismatch"}, status=403
-                )
 
         return data
 

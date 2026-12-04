@@ -12,12 +12,11 @@ _KO: dict[str, str] = {
     "err": "오류",
     "need_config": "먼저 설정 파일을 선택하세요.",
     "select_config_hint": "설정 파일을 선택하세요 (새 설정... 또는 설정...).",
-    "login_required": "로그인 후 파일을 볼 수 있습니다.",
+    "login_required": "기기를 등록하면 파일을 볼 수 있습니다.",
     "empty_folder": "이 폴더는 비어 있습니다.",
     # 상단
     "new_config": "새 설정...",
     "choose_config": "설정...",
-    "login": "로그인",
     "logout": "로그아웃",
     # 폼 다이얼로그
     "form_ok": "확인",
@@ -187,26 +186,50 @@ _KO: dict[str, str] = {
     "src_kind_directory": "디렉토리",
     "src_init_busy": "스토리지 초기화 중...",
     "transfer_init_block": "스토리지 초기화 중입니다. 잠시 후 다시 시도하세요.",
-    # 로그인
-    "login_email": "이메일:",
-    "login_password": "비밀번호:",
-    "login_keypw": "마스터키 백업 암호(선택, 없으면 비움):",
-    "login_busy": "로그인 중...",
-    "login_ok": "로그인 성공: {email}",
+    # 기기 등록 / 키 복원 (계정 비밀번호는 입력하지 않는다)
+    "enroll": "기기 등록",
+    "enroll_title": "기기 등록",
+    "enroll_server": "서버 URL:",
+    "enroll_code": "등록 코드 (웹 대시보드에서 발급, 예: 7KQ2-M9XD):",
+    "enroll_keypw": "키 백업 암호 (기존 계정이면 기존 암호, 처음이면 새 암호 8자 이상):",
+    "enroll_keypw2": "키 백업 암호 확인 (처음 등록할 때만 입력):",
+    "enroll_busy": "기기 등록 중...",
+    "enroll_ok": "기기 등록 완료: {device}",
+    "enroll_key_failed": (
+        "기기 등록은 완료됐지만 키 설정에 실패했습니다: {reason}. "
+        "키 복원 창에서 키 백업 암호로 복원하세요."
+    ),
+    "enroll_server_update": (
+        "서버 업데이트가 필요합니다(서버가 기기 등록을 지원하지 않습니다)."
+    ),
+    "restore_key": "키 복원...",
+    "restore_key_title": "키 복원",
+    "restore_key_pw": "키 백업 암호:",
+    "restore_key_busy": "키 복원 중...",
+    "restore_key_ok": "키 복원 완료({result}). daemon을 다시 시작하면 적용됩니다.",
+    "state_enrollment_required": (
+        "이 기기는 폐기되었거나 인증이 만료되어 온라인 기능을 멈췄습니다. "
+        "웹 대시보드에서 재등록 코드를 받아 '기기 등록'을 다시 하세요."
+    ),
+    "state_key_missing": (
+        "키 파일이 없어 동기화하지 않습니다. '파일 > 키 복원...' 으로 복원하세요."
+    ),
+    "state_key_mismatch": (
+        "서버 데이터와 로컬 키가 맞지 않아 동기화를 중단했습니다(로컬 키는 그대로). "
+        "복구: 'stardustfs key restore --replace'"
+    ),
+    "state_sync_rejected": (
+        "서버가 동기화 쓰기를 거부했습니다. 클라이언트와 서버 버전을 확인하세요."
+    ),
     "logout_busy": "로그아웃 중...",
     "logout_ok": "로그아웃 완료",
     # 새 설정
     "nc_pick_dir": "설정/저장 폴더 선택 (비어 있는 폴더 권장)",
     "nc_server": "서버 URL (비우면 오프라인 전용):",
     "nc_device": "디바이스 이름:",
-    "nc_key_title": "암호화 키",
-    "nc_key_q_short": "이 기기에서 새 암호화 키 생성(첫 기기면 체크, "
-                      "기존 계정이면 해제)",
     "nc_busy": "설정 생성 중...",
-    "nc_done_new": "설정과 새 키를 생성했습니다. 로그인 후 사용하세요.",
-    "nc_done_restore": (
-        "설정을 생성했습니다. '로그인'에서 키 백업 암호까지 입력하면 서버 백업에서 "
-        "키가 복원됩니다."
+    "nc_done": (
+        "설정을 생성했습니다. '기기 등록'에서 웹에서 받은 등록 코드를 입력하세요."
     ),
     # 메뉴 / 트레이
     "menu_language": "언어",
@@ -232,11 +255,10 @@ _EN: dict[str, str] = {
     "err": "Error",
     "need_config": "Select a config file first.",
     "select_config_hint": "Select a config file (New Config... or Open Config...).",
-    "login_required": "Sign in to view your files.",
+    "login_required": "Register this device to view your files.",
     "empty_folder": "This folder is empty.",
     "new_config": "New Config...",
     "choose_config": "Open Config...",
-    "login": "Sign In",
     "logout": "Sign Out",
     "form_ok": "OK",
     "form_cancel": "Cancel",
@@ -394,24 +416,55 @@ _EN: dict[str, str] = {
     "src_kind_directory": "Directory",
     "src_init_busy": "Initialising storage...",
     "transfer_init_block": "Storage is initialising. Please try again shortly.",
-    "login_email": "Email:",
-    "login_password": "Password:",
-    "login_keypw": "Master-key backup password (optional, leave blank to skip):",
-    "login_busy": "Signing in...",
-    "login_ok": "Signed in: {email}",
+    "enroll": "Register Device",
+    "enroll_title": "Register Device",
+    "enroll_server": "Server URL:",
+    "enroll_code": "Enrolment code (from the web dashboard, e.g. 7KQ2-M9XD):",
+    "enroll_keypw": (
+        "Key backup password (existing account: your current one; "
+        "first device: a new one, 8+ characters):"
+    ),
+    "enroll_keypw2": "Confirm key backup password (first registration only):",
+    "enroll_busy": "Registering device...",
+    "enroll_ok": "Device registered: {device}",
+    "enroll_key_failed": (
+        "The device is registered but key setup failed: {reason}. "
+        "Restore the key with your key backup password."
+    ),
+    "enroll_server_update": (
+        "The server needs updating (it does not support device registration)."
+    ),
+    "restore_key": "Restore Key...",
+    "restore_key_title": "Restore Key",
+    "restore_key_pw": "Key backup password:",
+    "restore_key_busy": "Restoring key...",
+    "restore_key_ok": "Key restored ({result}). Restart the daemon to apply it.",
+    "state_enrollment_required": (
+        "This device was revoked or its sign-in expired, so online features are "
+        "paused. Get a re-enrolment code from the web dashboard and register "
+        "the device again."
+    ),
+    "state_key_missing": (
+        "The key file is missing, so syncing is paused. "
+        "Use File > Restore Key... to restore it."
+    ),
+    "state_key_mismatch": (
+        "The server data does not match the local key, so syncing has stopped "
+        "(the local key is unchanged). To recover, run: "
+        "stardustfs key restore --replace"
+    ),
+    "state_sync_rejected": (
+        "The server rejected a sync write. Check the client and server versions."
+    ),
     "logout_busy": "Signing out...",
     "logout_ok": "Signed out",
     "nc_pick_dir": "Choose a config/storage folder (an empty folder is recommended)",
     "nc_server": "Server URL (leave blank for offline-only):",
     "nc_device": "Device name:",
-    "nc_key_title": "Encryption key",
-    "nc_key_q_short": "Generate a new encryption key on this device (tick for "
-                      "your first device, untick for an existing account)",
     "nc_busy": "Creating config...",
-    "nc_done_new": "Created the config and a new key. Sign in to continue.",
-    "nc_done_restore": (
-        "Config created. Sign in (including the key backup password) and the key "
-        "will be restored from the server backup."
+    "nc_done": (
+        "Config created. Use Register Device and enter the enrolment code "
+        "from the web dashboard."
     ),
     "menu_language": "Language",
     "lang_ko": "한국어",

@@ -154,6 +154,7 @@ class StatusBarMixin:
         상태도 읽어 상태바에 표시한다(대용량 백업이 멈춘 것처럼 보이지 않게).
         """
         try:
+            self._show_client_problems()
             if self.config_path and self._logged_in():
                 m = actions.metadata_mtime(self.config_path)
                 if m > self._last_meta_mtime:

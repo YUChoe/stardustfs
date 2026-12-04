@@ -23,6 +23,7 @@ import pytest
 import pytest_asyncio
 from aiohttp import web
 
+from tests import peer_mock
 from stardustlib.auth_client import AuthClient
 from stardustlib.storage_pool import StoragePool
 from stardustlib.metadata_store import MetadataStore
@@ -76,6 +77,7 @@ class _MockCentral:
     async def start(self) -> None:
         app = web.Application()
         app.router.add_post("/auth/verify", self._verify)
+        app.router.add_post("/auth/peer-token", self._peer_token)
         app.router.add_post("/replication/chunks", self._register_chunk)
         app.router.add_post("/replication/placement", self._placement)
         app.router.add_post("/replication/replicas", self._record_replica)
@@ -93,9 +95,12 @@ class _MockCentral:
 
     async def _verify(self, request: web.Request) -> web.Response:
         body = await request.json()
-        if body.get("token") == _TOKEN:
-            return web.json_response({"valid": True, "user_id": _OWNER})
-        return web.json_response({"valid": False})
+        return web.json_response(
+            peer_mock.verify_result(body.get("token"), {_TOKEN: _OWNER})
+        )
+
+    async def _peer_token(self, request: web.Request) -> web.Response:
+        return await peer_mock.issue_peer_token(request, {_TOKEN: _OWNER})
 
     async def _register_chunk(self, request: web.Request) -> web.Response:
         b = await request.json()
@@ -174,7 +179,10 @@ class _Holder:
         parity = ParityStore(storage_pool, store)
         auth = _FakeAuth(central_url, f"holder-{device_id}")
         self.parity = parity
-        self.p2p = P2PServer(storage_pool, auth, self.port, central_url, parity_store=parity)
+        self.p2p = P2PServer(
+            storage_pool, auth, self.port, central_url, parity_store=parity,
+            device_id=device_id,
+        )
 
     async def start(self) -> None:
         await self.p2p.start()

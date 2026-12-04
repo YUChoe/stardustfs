@@ -27,7 +27,7 @@ from typing import Any
 import httpx
 
 from stardustlib import chunker, replication_progress
-from stardustlib.auth_client import AuthClient
+from stardustlib.auth_client import AuthClient, revocation_hook
 from stardustlib.chunk_location import (
     KIND_PARITY,
     KIND_SOURCE,
@@ -38,6 +38,7 @@ from stardustlib.chunk_location import (
 )
 from stardustlib.encryption_engine import EncryptionEngine
 from stardustlib.exceptions import AuthenticationError
+from stardustlib.peer_token import SCOPE_REPLICA, PeerTokenError, PeerTokenProvider
 from stardustlib.remote_source import _EventLoopThread, direct_tcp_viable
 
 logger = logging.getLogger(__name__)
@@ -147,7 +148,12 @@ class ReplicationManager:
         self._timeout = timeout
         self._max_concurrent_repair = max_concurrent_repair
         self._io = io or _EventLoopThread.get_instance()
-        self._client = httpx.AsyncClient(timeout=timeout)
+        self._client = httpx.AsyncClient(
+            timeout=timeout,
+            event_hooks={"response": [revocation_hook(auth_client)]},
+        )
+        # 직접 TCP/UDP 홀더 요청에 싣는 holder·scope 제한 피어 토큰 캐시
+        self._peer_tokens = PeerTokenProvider(auth_client, self._server_url)
         # 직접 UDP(홀펀칭) 전송 콜백: async (device_id, op, payload) -> (status, result).
         # 데몬이 HolePunchService.send_op를 주입한다. 같은 _io 루프에서 await된다.
         self._udp_send = None
@@ -1365,6 +1371,17 @@ class ReplicationManager:
         relay = RelayClient(self._auth, self._server_url, device_id, self._io)
         return await relay.request_async(op, payload)
 
+    async def _peer_payload(self, device_id: str, body: dict) -> dict | None:
+        """직접 TCP/UDP용 payload(피어 토큰 포함). 발급 실패면 None(릴레이로 진행)."""
+        if not device_id:
+            return None
+        try:
+            peer_token = await self._peer_tokens.get(device_id, SCOPE_REPLICA)
+        except PeerTokenError as e:
+            logger.info("피어 토큰 발급 실패 dev=%s: %s — 릴레이만 시도", device_id, e)
+            return None
+        return {**body, "auth_token": peer_token}
+
     async def _holder_store(
         self, device_id: str, address: str, chunk_id: str,
         data: bytes, token: str,
@@ -1402,7 +1419,9 @@ class ReplicationManager:
         """_holder_store의 전송 캐스케이드 본체(직접 TCP → UDP → 릴레이)."""
         encoded = base64.b64encode(data).decode("ascii")
         body = {"chunk_id": chunk_id, "data": encoded}
-        authed = {**body, "auth_token": token}
+        # 직접 TCP/UDP에는 holder·scope에 묶인 피어 토큰을 싣는다(계정 토큰 미전송).
+        # 릴레이는 서버가 요청자 신원을 주입하므로 토큰 없는 body를 그대로 보낸다.
+        authed = await self._peer_payload(device_id, body)
 
         def _source_of(result) -> str:
             """홀더 응답에서 보관 소스를 읽는다(구버전 홀더는 빈 문자열)."""
@@ -1411,12 +1430,14 @@ class ReplicationManager:
             return ""
 
         # (1) 직접 TCP — 도달 가능성 없는 주소(다른 네트워크의 사설 IP)는 건너뛴다
-        if address and direct_tcp_viable(address):
+        if authed is not None and address and direct_tcp_viable(address):
             try:
                 resp = await self._client.post(
                     f"http://{address}/p2p/replica_store",
                     json=authed, timeout=DIRECT_HOLDER_TIMEOUT,
                 )
+                if resp.status_code in (401, 403):
+                    self._peer_tokens.invalidate(device_id)
                 if resp.status_code == _QUOTA_STATUS and device_id:
                     self._mark_quota_blocked(device_id)
                 if resp.status_code != 200:
@@ -1428,7 +1449,7 @@ class ReplicationManager:
             except (httpx.TimeoutException, httpx.NetworkError):
                 pass  # 도달 불가 → 다음 경로
         # (2) 직접 UDP(홀펀칭)
-        if self._udp_send is not None and device_id:
+        if authed is not None and self._udp_send is not None and device_id:
             try:
                 status, result = await self._udp_send(
                     device_id, "replica_store", authed
@@ -1443,7 +1464,7 @@ class ReplicationManager:
         if not device_id:
             return False, ""
         try:
-            result = await self._relay_op(device_id, "replica_store", authed)
+            result = await self._relay_op(device_id, "replica_store", body)
             return True, _source_of(result)
         except Exception as e:  # noqa: BLE001
             # RelayOpError.status로 홀더 핸들러의 원래 상태를 구분한다.
@@ -1465,7 +1486,7 @@ class ReplicationManager:
         단계로, 비-200은 재경로 무의미하므로 None. 모두 실패 시 None(다음 홀더로 진행).
         """
         body = {"chunk_id": chunk_id}
-        authed = {**body, "auth_token": token}
+        authed = await self._peer_payload(device_id, body)
 
         def _data_from(result: dict) -> bytes | None:
             try:
@@ -1474,7 +1495,7 @@ class ReplicationManager:
                 return None
 
         # (1) 직접 TCP — 도달 가능성 없는 주소는 건너뛴다
-        if address and direct_tcp_viable(address):
+        if authed is not None and address and direct_tcp_viable(address):
             try:
                 resp = await self._client.post(
                     f"http://{address}/p2p/replica_fetch",
@@ -1482,11 +1503,13 @@ class ReplicationManager:
                 )
                 if resp.status_code == 200:
                     return _data_from(resp.json())
+                if resp.status_code in (401, 403):
+                    self._peer_tokens.invalidate(device_id)
                 return None  # 404/403 등은 재경로 무의미
             except (httpx.TimeoutException, httpx.NetworkError):
                 pass  # 도달 불가 → 다음 경로
         # (2) 직접 UDP(홀펀칭)
-        if self._udp_send is not None and device_id:
+        if authed is not None and self._udp_send is not None and device_id:
             try:
                 status, result = await self._udp_send(
                     device_id, "replica_fetch", authed
@@ -1500,7 +1523,7 @@ class ReplicationManager:
         if not device_id:
             return None
         try:
-            result = await self._relay_op(device_id, "replica_fetch", authed)
+            result = await self._relay_op(device_id, "replica_fetch", body)
             return _data_from(result)
         except Exception as e:  # noqa: BLE001
             logger.info(

@@ -1,6 +1,6 @@
 """디바이스 등록 및 heartbeat 관리.
 
-중앙 서버에 디바이스를 등록하고, 주기적으로 heartbeat를 전송하여
+등록된 디바이스의 device_id를 확인하고, 주기적으로 heartbeat를 전송하여
 온라인 상태를 유지한다. 광고하는 connection_address는 로컬(LAN) 주소이며, 직접 TCP는
 같은 LAN에서만 성립한다. 다른 네트워크로의 직접 연결은 UDP 홀펀칭(holepunch)이
 담당한다(UPnP·reflexive 공인 IP 보정은 폐지 — 사용자 포트포워딩을 전제하지 않는다).
@@ -15,14 +15,12 @@ import socket
 
 import httpx
 
-from stardustlib.auth_client import AuthClient
+from stardustlib.auth_client import AuthClient, revocation_hook
 from stardustlib.exceptions import DeviceRegistrationError
 
 logger = logging.getLogger(__name__)
 
 # 상수
-_REGISTER_RETRY_INTERVAL = 10  # 초
-_REGISTER_MAX_RETRIES = 5
 _HEARTBEAT_NORMAL_INTERVAL = 60  # 초
 _HEARTBEAT_DEGRADED_INTERVAL = 120  # 초
 _HEARTBEAT_FAILURE_THRESHOLD = 3
@@ -100,87 +98,37 @@ class DeviceManager:
         self._consecutive_failures: int = 0
         self._connection_address: str = f"{_get_local_ip()}:{p2p_port}"
         self._offline: bool = False
-        self._client = httpx.AsyncClient(timeout=_REQUEST_TIMEOUT)
+        self._client = httpx.AsyncClient(
+            timeout=_REQUEST_TIMEOUT,
+            event_hooks={"response": [revocation_hook(auth_client)]},
+        )
 
     async def register(self) -> str:
-        """디바이스를 중앙 서버에 등록하고 device_id를 반환한다.
+        """등록 완료된 이 기기의 device_id를 반환한다.
 
-        기존 device_id가 캐시되어 있으면 재등록을 생략한다.
-        등록 실패 시 10초 간격으로 최대 5회 재시도하며,
-        모두 실패하면 오프라인 모드로 전환한다.
-
-        Returns:
-            등록된 device_id 문자열.
+        기기는 웹에서 발급한 등록 코드로 이미 등록되어 있다(``AuthClient.enroll``).
+        매 기동마다 ``POST /devices`` 로 자기 등록하지 않으며, device_id는 자격증명
+        저장소에서 읽는다. 등록되지 않았거나 재등록이 필요하면 오프라인으로 전환하고
+        DeviceRegistrationError를 낸다.
 
         Raises:
-            DeviceRegistrationError: 모든 재시도 실패 시.
+            DeviceRegistrationError: device_id가 없거나 재등록이 필요한 경우.
         """
-        # 기존 device_id 캐시 시 재등록 생략
         if self._device_id is not None:
-            logger.info(
-                "기존 device_id 캐시 사용: %s", self._device_id
-            )
+            logger.info("기존 device_id 캐시 사용: %s", self._device_id)
             return self._device_id
 
-        token = await self._auth_client.get_valid_token()
-        payload = {
-            "name": self._device_name,
-            "os": _get_os_info(),
-            "connection_address": self._connection_address,
-        }
-        headers = {"Authorization": f"Bearer {token}"}
-
-        last_error: Exception | None = None
-        for attempt in range(1, _REGISTER_MAX_RETRIES + 1):
-            try:
-                response = await self._client.post(
-                    f"{self._server_url}/devices",
-                    json=payload,
-                    headers=headers,
-                )
-                if response.status_code < 400:
-                    data = response.json()
-                    self._device_id = data.get("device_id") or data.get("id")
-                    self._offline = False
-                    logger.info(
-                        "디바이스 등록 성공: device_id=%s",
-                        self._device_id,
-                    )
-                    return self._device_id
-
-                # 4xx/5xx 응답
-                last_error = DeviceRegistrationError(
-                    f"서버 응답 {response.status_code}"
-                )
-                logger.warning(
-                    "디바이스 등록 실패 (시도 %d/%d): HTTP %d",
-                    attempt,
-                    _REGISTER_MAX_RETRIES,
-                    response.status_code,
-                )
-            except (httpx.TimeoutException, httpx.ConnectError) as e:
-                last_error = e  # type: ignore[assignment]
-                logger.warning(
-                    "디바이스 등록 실패 (시도 %d/%d): %s",
-                    attempt,
-                    _REGISTER_MAX_RETRIES,
-                    e,
-                )
-
-            if attempt < _REGISTER_MAX_RETRIES:
-                await asyncio.sleep(_REGISTER_RETRY_INTERVAL)
-
-        # 모든 재시도 실패 → 오프라인 모드
-        self._offline = True
-        logger.error(
-            "디바이스 등록 %d회 모두 실패, 오프라인 모드 전환",
-            _REGISTER_MAX_RETRIES,
-        )
-        raise DeviceRegistrationError(
-            f"디바이스 등록 {_REGISTER_MAX_RETRIES}회 재시도 후 실패: "
-            f"{last_error}"
-        )
-
+        device_id = self._auth_client.device_id
+        if not device_id or self._auth_client.enrollment_required:
+            self._offline = True
+            raise DeviceRegistrationError(
+                "등록된 기기가 아니거나 재등록이 필요합니다 "
+                "('stardustfs enroll --code XXXX-XXXX' 로 등록하세요)"
+            )
+        self._device_id = device_id
+        self._offline = False
+        logger.info("자격증명에서 device_id 확인: %s", device_id)
+        return device_id
     async def list_devices(self) -> list[dict]:
         """서버에서 내 계정에 등록된 디바이스 목록을 조회한다.
 
@@ -367,7 +315,10 @@ class DeviceManager:
                 headers=headers,
             )
 
-            if response.status_code < 400:
+            if self._auth_client.check_revoked(response):
+                self._offline = True
+                self._on_heartbeat_failure("device_revoked")
+            elif response.status_code < 400:
                 self._on_heartbeat_success()
             else:
                 self._on_heartbeat_failure(

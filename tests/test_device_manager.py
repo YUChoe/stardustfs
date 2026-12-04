@@ -1,12 +1,12 @@
 """DeviceManager 단위 테스트.
 
-등록 성공/재시도/실패, heartbeat 간격 변경을 검증한다.
+등록된 device_id 확인, 폐기 감지, heartbeat 간격 변경을 검증한다.
 """
 
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -17,7 +17,6 @@ from stardustlib.device_manager import (
     DeviceManager,
     _HEARTBEAT_DEGRADED_INTERVAL,
     _HEARTBEAT_NORMAL_INTERVAL,
-    _REGISTER_MAX_RETRIES,
 )
 from stardustlib.exceptions import DeviceRegistrationError
 
@@ -27,6 +26,9 @@ async def auth_client():
     """모의 AuthClient를 생성한다."""
     client = AsyncMock(spec=AuthClient)
     client.get_valid_token = AsyncMock(return_value="fake-token")
+    client.device_id = "dev-123"
+    client.enrollment_required = False
+    client.check_revoked = MagicMock(return_value=False)
     return client
 
 
@@ -44,121 +46,67 @@ async def device_manager(auth_client):
 
 
 class TestRegister:
-    """register() 메서드 테스트."""
+    """register() 메서드 테스트 — 등록 완료된 기기의 device_id만 읽는다."""
 
     @pytest.mark.asyncio
-    async def test_register_success(self, device_manager, auth_client):
-        """정상 등록 시 device_id를 반환한다."""
-        mock_response = httpx.Response(
-            200,
-            json={"device_id": "dev-123"},
-            request=httpx.Request("POST", "https://api.example.com/devices"),
-        )
-        with patch.object(
-            device_manager._client, "post", return_value=mock_response
-        ):
+    async def test_register_reads_enrolled_device_id(
+        self, device_manager, auth_client
+    ):
+        """자격증명의 device_id를 반환하고 서버에 POST /devices 하지 않는다."""
+        with patch.object(device_manager._client, "post") as post:
             result = await device_manager.register()
 
         assert result == "dev-123"
         assert device_manager.device_id == "dev-123"
         assert not device_manager.is_offline
+        post.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_register_cached_device_id(self, device_manager):
-        """기존 device_id 캐시 시 재등록을 생략한다."""
+        """기존 device_id 캐시 시 그대로 반환한다."""
         device_manager.device_id = "cached-id"
         result = await device_manager.register()
         assert result == "cached-id"
 
     @pytest.mark.asyncio
-    async def test_register_retry_then_success(
+    async def test_register_without_enrollment_fails(
         self, device_manager, auth_client
     ):
-        """처음 실패 후 재시도에서 성공한다."""
-        fail_response = httpx.Response(
-            500,
-            json={"error": "internal"},
-            request=httpx.Request("POST", "https://api.example.com/devices"),
-        )
-        success_response = httpx.Response(
-            200,
-            json={"device_id": "dev-456"},
-            request=httpx.Request("POST", "https://api.example.com/devices"),
-        )
-
-        call_count = 0
-
-        async def mock_post(*args, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count < 3:
-                return fail_response
-            return success_response
-
-        with patch.object(device_manager._client, "post", side_effect=mock_post):
-            with patch("stardustlib.device_manager.asyncio.sleep", new_callable=AsyncMock):
-                result = await device_manager.register()
-
-        assert result == "dev-456"
-        assert call_count == 3
-
-    @pytest.mark.asyncio
-    async def test_register_all_retries_fail(self, device_manager):
-        """모든 재시도 실패 시 오프라인 모드로 전환한다."""
-        fail_response = httpx.Response(
-            503,
-            json={"error": "unavailable"},
-            request=httpx.Request("POST", "https://api.example.com/devices"),
-        )
-
-        with patch.object(
-            device_manager._client, "post", return_value=fail_response
-        ):
-            with patch("stardustlib.device_manager.asyncio.sleep", new_callable=AsyncMock):
-                with pytest.raises(DeviceRegistrationError):
-                    await device_manager.register()
-
+        """등록되지 않은 기기(device_id 없음)는 오프라인으로 전환하고 실패한다."""
+        auth_client.device_id = None
+        with patch.object(device_manager._client, "post") as post:
+            with pytest.raises(DeviceRegistrationError):
+                await device_manager.register()
         assert device_manager.is_offline
         assert device_manager.device_id is None
+        post.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_register_network_error(self, device_manager):
-        """네트워크 오류 시 재시도 후 오프라인 모드로 전환한다."""
-        with patch.object(
-            device_manager._client,
-            "post",
-            side_effect=httpx.ConnectError("connection refused"),
-        ):
-            with patch("stardustlib.device_manager.asyncio.sleep", new_callable=AsyncMock):
-                with pytest.raises(DeviceRegistrationError):
-                    await device_manager.register()
-
+    async def test_register_when_reenrollment_required(
+        self, device_manager, auth_client
+    ):
+        """재등록 필요 상태(폐기됨)면 device_id가 있어도 실패한다."""
+        auth_client.enrollment_required = True
+        with pytest.raises(DeviceRegistrationError):
+            await device_manager.register()
         assert device_manager.is_offline
 
     @pytest.mark.asyncio
-    async def test_register_sends_correct_payload(
+    async def test_heartbeat_403_revoked_marks_offline(
         self, device_manager, auth_client
     ):
-        """등록 시 name, os, connection_address를 전송한다."""
-        captured_kwargs = {}
-
-        async def capture_post(*args, **kwargs):
-            captured_kwargs.update(kwargs)
-            return httpx.Response(
-                200,
-                json={"id": "dev-789"},
-                request=httpx.Request("POST", "https://api.example.com/devices"),
-            )
-
-        with patch.object(device_manager._client, "post", side_effect=capture_post):
-            await device_manager.register()
-
-        payload = captured_kwargs["json"]
-        assert payload["name"] == "test-device"
-        assert "os" in payload
-        assert "connection_address" in payload
-        assert captured_kwargs["headers"]["Authorization"] == "Bearer fake-token"
-
+        """heartbeat가 device_revoked(403)를 받으면 재등록 필요로 표시한다."""
+        device_manager.device_id = "dev-123"
+        auth_client.check_revoked = MagicMock(return_value=True)
+        response = httpx.Response(
+            403, json={"code": "device_revoked"},
+            request=httpx.Request("PUT", "https://api.example.com/x"),
+        )
+        with patch.object(device_manager._client, "put", return_value=response):
+            await device_manager._send_heartbeat()
+        auth_client.check_revoked.assert_called_once_with(response)
+        assert device_manager.is_offline
+        assert device_manager.consecutive_failures == 1
 
 class TestListDevices:
     """list_devices() 테스트."""

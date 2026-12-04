@@ -1,7 +1,8 @@
 """자격증명 저장소.
 
-인증 토큰(access/refresh)과 마스터키 백업 암호(key_password)를 클라이언트 로컬
-파일에 보관한다. 로그인 비밀번호는 저장하지 않는다.
+기기 인증 토큰(access/refresh)과 device_id를 클라이언트 로컬 파일에 보관한다.
+v2 형식(``version: 2``)은 계정 이메일·비밀번호·마스터키 백업 암호(key_password)를
+저장하지 않는다. v1(구버전) 파일은 읽을 수 있고, 이행 때 한 번만 쓰고 v2로 다시 쓴다.
 
 - 경로: ``{metadata_db}.credentials.json`` (daemon.json/syncstate.json과 동일 규칙)
 - 기록: tmp + os.replace 로 원자적(부분 기록 손상 방지)
@@ -22,6 +23,17 @@ logger = logging.getLogger(__name__)
 
 _LOCK_TIMEOUT = 10.0
 _LOCK_POLL = 0.1
+
+STORE_VERSION = 2
+# v2 파일에 절대 기록하지 않는 필드(Q6: 등록 후 key_password 미저장, 이메일 미저장)
+_V2_FORBIDDEN_FIELDS = ("key_password", "email")
+
+
+def is_legacy_store(data: dict | None) -> bool:
+    """구버전(v1) 저장소 여부. 토큰은 있으나 version<2 이거나 device_id가 없다."""
+    if not data:
+        return False
+    return int(data.get("version") or 1) < STORE_VERSION
 
 
 class CredentialStoreError(Exception):
@@ -87,6 +99,11 @@ class CredentialStore:
         return self._path
 
     @property
+    def metadata_db_path(self) -> str:
+        """이 저장소가 속한 metadata_db 경로(상태 파일 위치 계산용)."""
+        return self._path[: -len(".credentials.json")]
+
+    @property
     def lock_path(self) -> str:
         return self._path + ".lock"
 
@@ -111,7 +128,14 @@ class CredentialStore:
         return data
 
     def save(self, data: dict) -> None:
-        """저장소를 원자적으로 기록하고 소유자 전용 권한을 부여한다."""
+        """저장소를 원자적으로 기록하고 소유자 전용 권한을 부여한다.
+
+        v2 데이터에서는 ``key_password``/``email`` 필드를 방어적으로 제거한다.
+        """
+        if int(data.get("version") or 1) >= STORE_VERSION:
+            data = {
+                k: v for k, v in data.items() if k not in _V2_FORBIDDEN_FIELDS
+            }
         tmp = self._path + ".tmp"
         parent = os.path.dirname(self._path)
         if parent:
