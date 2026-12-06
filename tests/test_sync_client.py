@@ -1,7 +1,7 @@
 """SyncClient 단위 테스트.
 
-초기 동기화, 주기적 업로드, 오프라인→온라인 복구,
-key 업로드/다운로드를 검증한다.
+초기 동기화, 주기적 업로드, 오프라인→온라인 복구, 조건부 쓰기(첫 업로드·CAS),
+키 불일치 처리를 검증한다. 키 백업 API는 key_setup 테스트에서 검증한다.
 """
 
 import asyncio
@@ -15,7 +15,6 @@ import pytest_asyncio
 
 from stardustlib.auth_client import AuthClient
 from stardustlib.conflict_resolver import ConflictResolver
-from stardustlib.exceptions import KeyNotFoundError, SyncError
 from stardustlib.metadata_store import MetadataStore
 from stardustlib.sync_client import SyncClient
 
@@ -63,6 +62,9 @@ async def sync_client(auth_client, metadata_store, conflict_resolver):
         conflict_resolver=conflict_resolver,
         interval_seconds=1,
     )
+    # 이 파일의 테스트는 전체 blob(레거시/폴백) 경로를 검증한다.
+    # 레코드(증분) 경로는 test_sync_records_client.py에서 별도로 검증한다.
+    sc._record_mode = False
     yield sc
     await sc.stop()
 
@@ -321,93 +323,226 @@ class TestUploadMetadata:
         assert sync_client._consecutive_failures == 3
 
 
-class TestUploadKey:
-    """upload_key() 테스트."""
+class TestConditionalWrites:
+    """모든 blob PUT은 X-Base-Version 조건을 싣는다(헤더 없는 쓰기 없음)."""
 
     @pytest.mark.asyncio
-    async def test_upload_key_success(self, sync_client, httpx_mock):
-        """key 업로드 성공."""
-        httpx_mock.add_response(
-            url="http://test-server/sync/key",
-            method="PUT",
-            status_code=200,
-        )
-        await sync_client.upload_key(b"encrypted-blob")
-
-    @pytest.mark.asyncio
-    async def test_upload_key_retries_on_failure(
-        self, sync_client, httpx_mock
+    async def test_upload_sends_base_version(
+        self, sync_client, metadata_store, httpx_mock
     ):
-        """3회 재시도 후 실패 시 SyncError."""
-        for _ in range(3):
-            httpx_mock.add_exception(
-                httpx.ConnectError("Connection refused"),
-                url="http://test-server/sync/key",
-            )
-
-        with pytest.raises(SyncError, match="retries"):
-            await sync_client.upload_key(b"encrypted-blob")
+        metadata_store.insert(
+            "/a.txt", "vol1", "a.txt", 10, time.time(), time.time(),
+        )
+        sync_client._last_synced_version = 4
+        httpx_mock.add_response(
+            url="http://test-server/sync/metadata", method="PUT",
+            json={"version": 5},
+        )
+        await sync_client.upload_metadata()
+        put = [r for r in httpx_mock.get_requests() if r.method == "PUT"][0]
+        assert put.headers["X-Base-Version"] == "4"
 
     @pytest.mark.asyncio
-    async def test_upload_key_succeeds_on_retry(
-        self, sync_client, httpx_mock
+    async def test_428_is_recorded_and_not_retried(
+        self, sync_client, metadata_store, httpx_mock
     ):
-        """2회 실패 후 3회째 성공."""
-        httpx_mock.add_exception(
-            httpx.ConnectError("fail"),
-            url="http://test-server/sync/key",
-        )
-        httpx_mock.add_exception(
-            httpx.ConnectError("fail"),
-            url="http://test-server/sync/key",
+        """428(조건 필요)은 재시도·병합 없이 상태 파일에 사유를 남긴다."""
+        from stardustlib import client_state
+
+        metadata_store.insert(
+            "/a.txt", "vol1", "a.txt", 10, time.time(), time.time(),
         )
         httpx_mock.add_response(
-            url="http://test-server/sync/key",
-            method="PUT",
-            status_code=200,
+            url="http://test-server/sync/metadata", method="PUT",
+            status_code=428, json={"detail": "x", "code": "precondition_required"},
         )
-        await sync_client.upload_key(b"encrypted-blob")
+        await sync_client.upload_metadata()
 
-
-class TestDownloadKey:
-    """download_key() 테스트."""
+        assert len(httpx_mock.get_requests()) == 1
+        state = client_state.read_state(metadata_store._db_path)
+        assert state["sync"] == "precondition_required"
+        assert metadata_store.lookup("/a.txt").sync_status == "pending"
 
     @pytest.mark.asyncio
-    async def test_download_key_success(self, sync_client, httpx_mock):
-        """key 다운로드 성공."""
-        httpx_mock.add_response(
-            url="http://test-server/sync/key",
-            method="GET",
-            content=b"encrypted-key-blob",
-        )
-        result = await sync_client.download_key()
-        assert result == b"encrypted-key-blob"
-
-    @pytest.mark.asyncio
-    async def test_download_key_not_found(self, sync_client, httpx_mock):
-        """서버에 key 없으면 KeyNotFoundError."""
-        httpx_mock.add_response(
-            url="http://test-server/sync/key",
-            method="GET",
-            status_code=404,
-        )
-        with pytest.raises(KeyNotFoundError):
-            await sync_client.download_key()
-
-    @pytest.mark.asyncio
-    async def test_download_key_retries_on_failure(
-        self, sync_client, httpx_mock
+    async def test_mode_mismatch_is_recorded(
+        self, sync_client, metadata_store, httpx_mock
     ):
-        """3회 재시도 후 실패 시 SyncError."""
-        for _ in range(3):
-            httpx_mock.add_exception(
-                httpx.TimeoutException("timeout"),
-                url="http://test-server/sync/key",
-            )
+        from stardustlib import client_state
 
-        with pytest.raises(SyncError, match="retries"):
-            await sync_client.download_key()
+        metadata_store.insert(
+            "/a.txt", "vol1", "a.txt", 10, time.time(), time.time(),
+        )
+        httpx_mock.add_response(
+            url="http://test-server/sync/metadata", method="PUT",
+            status_code=409, json={"detail": "x", "code": "mode_mismatch"},
+        )
+        await sync_client.upload_metadata()
+        assert len(httpx_mock.get_requests()) == 1  # 병합 재시도 없음
+        state = client_state.read_state(metadata_store._db_path)
+        assert state["sync"] == "mode_mismatch"
 
+
+class TestCreateUpload:
+    """첫 업로드: X-Base-Version: 0 (생성 전용) + 409 시 병합 후 CAS 1회."""
+
+    @pytest.mark.asyncio
+    async def test_first_upload_sends_base_version_zero(
+        self, sync_client, metadata_store, httpx_mock
+    ):
+        metadata_store.insert(
+            "/a.txt", "vol1", "a.txt", 10, time.time(), time.time(),
+        )
+        httpx_mock.add_response(
+            url="http://test-server/sync/metadata", method="PUT",
+            json={"version": 1},
+        )
+        await sync_client._create_upload()
+        put = httpx_mock.get_requests()[0]
+        assert put.headers["X-Base-Version"] == "0"
+        assert sync_client._last_synced_version == 1
+        assert metadata_store.lookup("/a.txt").sync_status == "synced"
+
+    @pytest.mark.asyncio
+    async def test_conflict_merges_then_uploads_once_with_cas(
+        self, sync_client, metadata_store, httpx_mock, tmp_path
+    ):
+        """두 기기가 동시에 첫 업로드: 409를 받은 쪽은 병합 후 CAS 업로드 1회(강제)."""
+        # 로컬 전용 레코드(서버에는 없음)
+        metadata_store.insert(
+            "/local.txt", "vol1", "local.txt", 10, time.time(), time.time(),
+        )
+        # 다른 기기가 먼저 올린 서버 DB
+        server_db = str(tmp_path / "server.db")
+        server_store = MetadataStore(server_db, b"\x00" * 32)
+        server_store.initialize()
+        server_store.insert(
+            "/remote.txt", "vol2", "remote.txt", 5, time.time(), time.time(),
+        )
+        server_store.close()
+        with open(server_db, "rb") as f:
+            server_blob = f.read()
+
+        url = "http://test-server/sync/metadata"
+        httpx_mock.add_response(  # 1) 생성 전용 PUT → 409
+            url=url, method="PUT", status_code=409,
+            json={"detail": "exists", "code": "metadata_exists",
+                  "current_version": 3, "mode": "blob"},
+        )
+        httpx_mock.add_response(  # 2) 상태 조회
+            url=f"{url}/status", method="GET", json={"version": 3},
+        )
+        httpx_mock.add_response(  # 3) 서버 blob 다운로드
+            url=url, method="GET", content=server_blob,
+        )
+        httpx_mock.add_response(  # 4) CAS 업로드
+            url=url, method="PUT", json={"version": 4},
+        )
+
+        await sync_client._create_upload()
+
+        puts = [r for r in httpx_mock.get_requests() if r.method == "PUT"]
+        assert [r.headers["X-Base-Version"] for r in puts] == ["0", "3"]
+        assert metadata_store.lookup("/remote.txt") is not None  # 병합됨
+        # 두 번째 PUT 본문(= 서버에 남는 최종 DB)에 양쪽 파일이 모두 들어 있다
+        uploaded = tmp_path / "uploaded.db"
+        uploaded.write_bytes(puts[1].content)
+        final = MetadataStore(str(uploaded), b"\x00" * 32)
+        final.initialize()
+        assert final.lookup("/local.txt") is not None
+        assert final.lookup("/remote.txt") is not None
+        final.close()
+        assert sync_client._last_synced_version == 4
+        assert metadata_store.lookup("/local.txt").sync_status == "synced"
+
+    @pytest.mark.asyncio
+    async def test_force_upload_even_without_pending(
+        self, sync_client, metadata_store, httpx_mock
+    ):
+        """force=True는 pending이 없어도 CAS(blob) 업로드를 수행한다."""
+        sync_client._last_synced_version = 3
+        httpx_mock.add_response(
+            url="http://test-server/sync/metadata", method="PUT",
+            json={"version": 4},
+        )
+        await sync_client.upload_metadata(force=True)
+        put = httpx_mock.get_requests()[0]
+        assert put.headers["X-Base-Version"] == "3"
+        assert sync_client._last_synced_version == 4
+
+    @pytest.mark.asyncio
+    async def test_no_headerless_put_anywhere(self):
+        """소스에 헤더 없는 PUT /sync/metadata 경로(_force_upload)가 남아 있지 않다."""
+        import inspect
+
+        from stardustlib import sync_client as module
+
+        source = inspect.getsource(module)
+        assert "_force_upload" not in source
+        assert not hasattr(module.SyncClient, "upload_key")
+        assert not hasattr(module.SyncClient, "download_key")
+
+
+class TestKeyMismatch:
+    """KeyMismatchError는 AES-GCM 인증 실패(InvalidTag)일 때만. 그 외는 별도 오류."""
+
+    @pytest.fixture
+    def keyed_client(self, auth_client, metadata_store, conflict_resolver):
+        sc = SyncClient(
+            auth_client, "http://test-server", metadata_store,
+            conflict_resolver, 1, encryption_key=os.urandom(32),
+        )
+        sc._record_mode = False
+        return sc
+
+    def test_invalid_tag_is_key_mismatch_and_flags_state(
+        self, keyed_client, metadata_store
+    ):
+        from stardustlib import client_state
+        from stardustlib.exceptions import KeyMismatchError
+
+        other = SyncClient.__new__(SyncClient)
+        other._encryption_key = os.urandom(32)
+        blob = SyncClient._encrypt_blob(other, b"x" * 64)
+
+        with pytest.raises(KeyMismatchError):
+            keyed_client._decrypt_blob(blob)
+        assert keyed_client.key_mismatch is True
+        state = client_state.read_state(metadata_store._db_path)
+        assert state["key"] == "mismatch"
+
+    def test_short_blob_is_corrupt_not_key_mismatch(self, keyed_client):
+        from stardustlib.exceptions import CorruptServerBlobError, KeyMismatchError
+
+        with pytest.raises(CorruptServerBlobError) as exc:
+            keyed_client._decrypt_blob(b"short")
+        assert not isinstance(exc.value, KeyMismatchError)
+        assert keyed_client.key_mismatch is False
+
+    @pytest.mark.asyncio
+    async def test_unreadable_db_is_metadata_sync_error(self, keyed_client):
+        """복호화는 성공했지만 DB로 열 수 없으면 MetadataSyncError(키 불일치 아님)."""
+        from stardustlib.exceptions import KeyMismatchError, MetadataSyncError
+
+        blob = keyed_client._encrypt_blob(b"not a sqlite database" * 20)
+        with pytest.raises(MetadataSyncError) as exc:
+            await keyed_client._merge_server_metadata(blob)
+        assert not isinstance(exc.value, KeyMismatchError)
+        assert keyed_client.key_mismatch is False
+
+    @pytest.mark.asyncio
+    async def test_mismatch_stops_upload_and_keeps_pending(
+        self, keyed_client, metadata_store, httpx_mock
+    ):
+        """불일치 상태에서는 업로드·병합을 하지 않는다(요청 없음)."""
+        metadata_store.insert(
+            "/a.txt", "vol1", "a.txt", 10, time.time(), time.time(),
+        )
+        keyed_client._key_mismatch = True
+        await keyed_client.upload_metadata()
+        await keyed_client._download_and_merge()
+        await keyed_client.initial_sync()
+        assert httpx_mock.get_requests() == []
+        assert metadata_store.lookup("/a.txt").sync_status == "pending"
 
 class TestPeriodicSync:
     """start_periodic_sync() / stop() 테스트."""
@@ -425,6 +560,7 @@ class TestPeriodicSync:
             conflict_resolver=conflict_resolver,
             interval_seconds=1,
         )
+        sc._record_mode = False  # 이 테스트는 blob 경로 검증
         httpx_mock.add_response(
             url="http://test-server/sync/metadata/status",
             method="GET",
@@ -464,6 +600,7 @@ class TestPeriodicSync:
             conflict_resolver=conflict_resolver,
             interval_seconds=1,
         )
+        sc._record_mode = False  # 이 테스트는 blob 경로 검증
         httpx_mock.add_response(
             url="http://test-server/sync/metadata/status",
             method="GET",

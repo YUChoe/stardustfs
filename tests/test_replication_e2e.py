@@ -23,8 +23,9 @@ import pytest
 import pytest_asyncio
 from aiohttp import web
 
+from tests import peer_mock
 from stardustlib.auth_client import AuthClient
-from stardustlib.jbod_manager import JBODManager
+from stardustlib.storage_pool import StoragePool
 from stardustlib.metadata_store import MetadataStore
 from stardustlib.p2p_server import P2PServer
 from stardustlib.parity_store import ParityStore
@@ -76,6 +77,7 @@ class _MockCentral:
     async def start(self) -> None:
         app = web.Application()
         app.router.add_post("/auth/verify", self._verify)
+        app.router.add_post("/auth/peer-token", self._peer_token)
         app.router.add_post("/replication/chunks", self._register_chunk)
         app.router.add_post("/replication/placement", self._placement)
         app.router.add_post("/replication/replicas", self._record_replica)
@@ -93,17 +95,28 @@ class _MockCentral:
 
     async def _verify(self, request: web.Request) -> web.Response:
         body = await request.json()
-        if body.get("token") == _TOKEN:
-            return web.json_response({"valid": True, "user_id": _OWNER})
-        return web.json_response({"valid": False})
+        return web.json_response(
+            peer_mock.verify_result(body.get("token"), {_TOKEN: _OWNER})
+        )
+
+    async def _peer_token(self, request: web.Request) -> web.Response:
+        return await peer_mock.issue_peer_token(request, {_TOKEN: _OWNER})
 
     async def _register_chunk(self, request: web.Request) -> web.Response:
         b = await request.json()
         key = (_OWNER, b["file_ref"])
-        entry = {"chunk_id": b["chunk_id"], "idx": b["idx"], "size": b["size"]}
+        entry = {
+            "chunk_id": b["chunk_id"], "idx": b["idx"], "size": b["size"],
+            "hash": b.get("hash"),
+        }
         lst = self.chunks.setdefault(key, [])
-        if all(c["chunk_id"] != b["chunk_id"] for c in lst):
+        existing = next(
+            (c for c in lst if c["chunk_id"] == b["chunk_id"]), None
+        )
+        if existing is None:
             lst.append(entry)
+        elif b.get("hash"):
+            existing["hash"] = b["hash"]  # 재복제 시 해시 갱신(실서버와 동일)
         self.chunk_owner[b["chunk_id"]] = _OWNER
         return web.json_response({"status": "ok"})
 
@@ -121,8 +134,9 @@ class _MockCentral:
     async def _record_replica(self, request: web.Request) -> web.Response:
         b = await request.json()
         lst = self.replicas.setdefault(b["chunk_id"], [])
-        if b["holder_device_id"] not in lst:
-            lst.append(b["holder_device_id"])
+        entry = (b["holder_device_id"], b.get("source_id", ""))
+        if entry not in lst:
+            lst.append(entry)
         return web.json_response({"status": "ok"})
 
     async def _list_chunks(self, request: web.Request) -> web.Response:
@@ -135,12 +149,13 @@ class _MockCentral:
     async def _list_replicas(self, request: web.Request) -> web.Response:
         chunk_id = request.match_info["chunk_id"]
         out = []
-        for d in self.replicas.get(chunk_id, []):
+        for d, source_id in self.replicas.get(chunk_id, []):
             h = self.holders.get(d)
             if h is None:
                 continue
             out.append({
                 "device_id": d,
+                "source_id": source_id,
                 "connection_address": h["address"],
                 "is_online": h["online"],
                 "status": "active",
@@ -160,11 +175,14 @@ class _Holder:
         src.initialize()
         store = MetadataStore(os.path.join(self._dir, ".m.db"), b"\x00" * 32)
         store.initialize()
-        jbod = JBODManager([src], store, encryption_engine=None)
-        parity = ParityStore(os.path.join(self._dir, "parity"))
+        storage_pool = StoragePool([src], store, encryption_engine=None)
+        parity = ParityStore(storage_pool, store)
         auth = _FakeAuth(central_url, f"holder-{device_id}")
         self.parity = parity
-        self.p2p = P2PServer(jbod, auth, self.port, central_url, parity_store=parity)
+        self.p2p = P2PServer(
+            storage_pool, auth, self.port, central_url, parity_store=parity,
+            device_id=device_id,
+        )
 
     async def start(self) -> None:
         await self.p2p.start()
@@ -193,14 +211,14 @@ async def env():
 
     store = MetadataStore(os.path.join(owner_dir, ".m.db"), b"\x01" * 32)
     store.initialize()
-    jbod = JBODManager([src], store, encryption_engine=EncryptionEngine(key))
+    storage_pool = StoragePool([src], store, encryption_engine=EncryptionEngine(key))
     owner_auth = _FakeAuth(central.url, _OWNER)
     mgr = ReplicationManager(
-        owner_auth, central.url, store, jbod,
-        chunk_size=64, min_replicas=3,
+        owner_auth, central.url, store, storage_pool,
+        chunk_size=64, target_copies=3,
     )
 
-    yield {"central": central, "holders": holders, "mgr": mgr, "jbod": jbod}
+    yield {"central": central, "holders": holders, "mgr": mgr, "storage_pool": storage_pool}
 
     mgr.close()
     for h in holders:
@@ -211,7 +229,7 @@ async def env():
 async def _put_file(env, vpath: str, content: bytes) -> None:
     import asyncio
 
-    await asyncio.to_thread(env["jbod"].write_file, vpath, content)
+    await asyncio.to_thread(env["storage_pool"].write_file, vpath, content)
 
 
 @pytest.mark.asyncio
@@ -223,7 +241,7 @@ async def test_replicate_then_recover_roundtrip(env):
 
     result = await asyncio.to_thread(env["mgr"].replicate, "/doc.bin")
     assert result.status == "replicated"
-    assert all(n == 3 for n in result.replicas_per_chunk)
+    assert all(n == 3 for n in result.copies_per_chunk)
 
     # 호스트는 암호문만 보관(평문 비가독) — 홀더 ParityStore에 평문이 없다.
     for holder in env["holders"]:
@@ -233,7 +251,7 @@ async def test_replicate_then_recover_roundtrip(env):
     await _put_file(env, "/doc.bin", b"corrupted")
     n = await asyncio.to_thread(env["mgr"].recover, "/doc.bin")
     assert n == len(content)
-    assert await asyncio.to_thread(env["jbod"].read_file, "/doc.bin") == content
+    assert await asyncio.to_thread(env["storage_pool"].read_file, "/doc.bin") == content
 
 
 @pytest.mark.asyncio
@@ -251,7 +269,7 @@ async def test_swarm_recover_with_one_reachable_holder(env):
 
     n = await asyncio.to_thread(env["mgr"].recover, "/blob")
     assert n == len(content)
-    assert await asyncio.to_thread(env["jbod"].read_file, "/blob") == content
+    assert await asyncio.to_thread(env["storage_pool"].read_file, "/blob") == content
 
 
 @pytest.mark.asyncio
@@ -279,7 +297,7 @@ async def test_pending_when_insufficient_holders(env):
     await _put_file(env, "/y", os.urandom(100))
     result = await asyncio.to_thread(env["mgr"].replicate, "/y")
     assert result.status == "pending"
-    assert all(n <= 1 for n in result.replicas_per_chunk)
+    assert all(n <= 1 for n in result.copies_per_chunk)
 
 
 @pytest.mark.asyncio

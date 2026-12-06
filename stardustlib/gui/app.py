@@ -1,8 +1,17 @@
-"""StardustFS Tkinter GUI.
+"""StardustFS Tkinter GUI — 메인 윈도우 셸.
 
-파일 탐색기(목록/업로드/다운로드/폴더/삭제/이동/복사) + 디바이스 + 스토리지 소스
-관리 + daemon 제어 + 로그인/로그아웃. i18n(ko/en), 시스템 트레이 최소화(선택 의존
-pystray) 지원. 창 닫기(X)는 트레이로 숨기고, 트레이 '종료'로만 실제 종료한다.
+파일 탐색기 + 디바이스·스토리지 관리 + daemon 제어 + 로그인을 한 창에 모은다.
+이 모듈은 창·테마·메뉴·트레이와 워커 브리지만 담고, 화면 영역별 동작은 믹스인으로
+나눠 두었다:
+
+- panel_files / file_ops: 파일 목록 위젯과 파일 동작
+- panel_mgmt: 하단 스토리지·디바이스 패널
+- statusbar: 하단 상태바, 진행 표시, 메타데이터 폴링
+- daemon_control: daemon 감독
+- session: 설정 진입과 로그인
+
+i18n(ko/en), 시스템 트레이 최소화(선택 의존 pystray) 지원. 창 닫기(X)는 트레이로
+숨기고, 트레이 '종료'로만 실제 종료한다.
 
 네트워크/파일 작업은 워커 스레드에서 수행하고 결과를 메인 스레드로 전달한다.
 """
@@ -13,39 +22,91 @@ import logging
 import os
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import ttk
 
-from stardustlib.gui import actions, i18n, tray
+from stardustlib.gui import i18n, prefs, theme, tray
+from stardustlib.gui.daemon_control import DaemonControlMixin
+from stardustlib.gui.file_ops import FileOpsMixin
+from stardustlib.gui.panel_files import FilesPanelMixin
+from stardustlib.gui.panel_mgmt import MgmtPanelMixin
+from stardustlib.gui.session import SessionMixin
+from stardustlib.gui.statusbar import StatusBarMixin
+from stardustlib.gui.window_theme import WindowThemeMixin
 from stardustlib.gui.worker import Worker
 
 logger = logging.getLogger(__name__)
 
+# 창 기본 크기·최소 크기(px).
+_WIN_SIZE = (900, 620)
+_WIN_MIN = (760, 480)
 
-def _human(n: int) -> str:
-    size = float(n)
-    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if size < 1024 or unit == "TiB":
-            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
-        size /= 1024
-    return f"{n} B"
+# 세로 분할에서 파일 목록 pane이 차지하는 초기 비율(나머지는 스토리지·디바이스
+# 패널). 이 pane에는 액션 툴바가 함께 들어 있고 관리 패널에도 헤더·액션 바가
+# 있으므로, 목록만 있던 때보다 아래쪽에 자리를 더 준다 — 그러지 않으면 관리 트리에
+# 디바이스 행만 보이고 그 아래 소스가 스크롤 밖으로 밀린다. 사용자가 분할선을
+# 옮기면 그 비율이 prefs에 저장되어 다음부터 그 위치로 열린다.
+_FILE_PANE_RATIO = 0.58
+
+# 분할선을 위로 끌 때 파일 목록에 남겨 두는 최소 높이(px, 헤딩 + 두어 행).
+_MIN_LIST_HEIGHT = 60
 
 
-class StardustApp:
+class StardustApp(
+    FilesPanelMixin,
+    FileOpsMixin,
+    MgmtPanelMixin,
+    StatusBarMixin,
+    DaemonControlMixin,
+    SessionMixin,
+    WindowThemeMixin,
+):
     """메인 윈도우."""
 
-    def __init__(self, root: tk.Tk, config_path: str | None) -> None:
+    def __init__(
+        self, root: tk.Tk, config_path: str | None, instance_lock=None
+    ) -> None:
         self.root = root
         self.config_path = config_path
+        # 단일 인스턴스 락(선택). 메인루프에서 heartbeat를 갱신하고, 두 번째 실행이
+        # 남긴 포커스 요청을 소비해 창을 앞으로 올린다.
+        self._instance_lock = instance_lock
         self.vpath = "/"
         self.worker = Worker()
         self._rows: dict[str, dict] = {}
-        self._auto_started = False
+        self._last_rows: list[dict] = []  # 마지막으로 받은 서버 목록(정렬 재적용용)
+        # 업로드 큐. 별도 창 없이 파일 목록에 진행 행으로 그린다.
+        self._uploads: list = []
+        self._uploading = False
+        self._upload_ok = self._upload_fail = self._upload_skip = 0
+        self._upload_written = False
+        # daemon은 항상 온라인으로 감독(supervise)한다. 다음 재시작 허용 시각(쿨다운).
+        self._daemon_restart_until = 0.0
+        # 직전 폴링에서 본 daemon 생존 여부. 정지→실행 전이를 감지해 조회 세션을
+        # 다시 연다(daemon이 FAT 이미지를 만들기 전에 열린 세션은 소스가 비활성이다).
+        self._daemon_was_running: bool | None = None
+        # 상태바에 복제 진행을 표시 중인지(끝나면 기본 문구로 되돌리기 위함).
+        self._showing_progress = False
         self._last_meta_mtime = 0.0
-        self.lang = i18n.detect_lang()
+        # 표시 설정은 사용자 단위로 저장한다. 없으면 언어는 로케일 추정,
+        # 테마는 디자인 시스템 기본(Primer 다크).
+        self.lang = prefs.lang(i18n.detect_lang())
         self.t = i18n.get_text(self.lang)
+        self.theme = prefs.theme("dark")
+        self._sort = prefs.sort()
+        self._mgmt_collapsed = prefs.flag("mgmt_collapsed")
+        self._sash_ratio = prefs.ratio("sash_ratio", _FILE_PANE_RATIO)
+        self._icon_photo = None  # 브랜드 마크 아이콘 참조(GC 방지)
 
         root.title(self.t["app_title"])
-        root.geometry("800x540")
+        # 주 모니터 중앙에 배치(위치 미지정 시 터미널/커서 기준으로 화면 밖·보조
+        # 모니터에 열려 "안 보임"으로 오인되는 것을 막는다).
+        _w, _h = _WIN_SIZE
+        _sw, _sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        _x, _y = max(0, (_sw - _w) // 2), max(0, (_sh - _h) // 2)
+        root.geometry(f"{_w}x{_h}+{_x}+{_y}")
+        root.minsize(*_WIN_MIN)
+        self._icon_photo = theme.set_window_icon(root)
+        self._apply_theme()
         self._build_menu()
         self.body = ttk.Frame(root)
         self.body.pack(fill="both", expand=True)
@@ -53,24 +114,120 @@ class StardustApp:
         self._setup_tray()
 
         self.root.after(80, self._tick)
+        self.root.after(150, self._apply_titlebar)  # 매핑 후 제목표시줄 색 재적용
+        # 터미널에서 실행 시 창이 터미널 뒤(비-포그라운드)에 열려 "안 보임"으로
+        # 오인되는 것을 막는다. 매핑 후 한 번 앞으로 끌어올린다(항상 위는 아님).
+        self.root.after(180, self._bring_to_front)
         self.root.after(200, self._refresh_daemon)
+        self.root.after(250, self._mgmt_poll)  # 하단 스토리지·디바이스 패널 갱신 루프
         self.root.after(3000, self._poll_meta)
+        if self._instance_lock is not None:
+            self.root.after(300, self._instance_poll)
         if self.config_path:
             self.refresh()
         else:
             self._set_status(self.t["select_config_hint"])
 
+    # --- 창 표시 / 단일 인스턴스 ---
+
+    def _instance_poll(self) -> None:
+        """단일 인스턴스 heartbeat 갱신 + 두 번째 실행의 포커스 요청 처리.
+
+        갱신이 멈추면(창이 얼어붙으면) 락이 stale이 되어 새 인스턴스가 뜬다 —
+        응답하지 않는 창을 붙들고 사용자를 막지 않기 위한 의도된 동작이다.
+        """
+        from stardustlib.single_instance import (
+            BEAT_INTERVAL_SECONDS,
+            consume_focus_request,
+        )
+
+        lock = self._instance_lock
+        if lock is None:
+            return
+        lock.beat()
+        if consume_focus_request(lock.path):
+            logger.info("두 번째 실행 요청 — 기존 창을 앞으로 올립니다")
+            self._show_window()
+        self.root.after(int(BEAT_INTERVAL_SECONDS * 1000), self._instance_poll)
+
+    def _show_window(self) -> None:
+        """트레이로 숨었거나 최소화된 창을 다시 보여주고 앞으로 올린다."""
+        try:
+            self.root.deiconify()
+        except Exception:  # noqa: BLE001 — 이미 표시 중이면 무시
+            pass
+        self._bring_to_front()
+
+    def _bring_to_front(self) -> None:
+        """시작 시 창을 화면 앞으로 올려 포커스한다(일시적 topmost 후 해제)."""
+        try:
+            self.root.deiconify()
+            self.root.update_idletasks()
+            self.root.lift()
+            self.root.attributes("-topmost", True)
+            self.root.after(300, lambda: self.root.attributes("-topmost", False))
+            self.root.focus_force()
+            # 진단: 창이 안 보인다는 신고 시 위치/화면을 로그로 확인한다.
+            logger.info(
+                "GUI 창 표시: geometry=%s screen=%dx%d state=%s",
+                self.root.winfo_geometry(),
+                self.root.winfo_screenwidth(), self.root.winfo_screenheight(),
+                self.root.state(),
+            )
+        except Exception as e:  # noqa: BLE001 — 플랫폼별 실패는 무시
+            logger.warning("창 포그라운드 실패: %s", e)
+
     # --- 메뉴 / 트레이 ---
 
     def _build_menu(self) -> None:
-        menubar = tk.Menu(self.root)
-        lang_menu = tk.Menu(menubar, tearoff=0)
-        lang_menu.add_command(label=self.t["lang_ko"],
-                              command=lambda: self._set_language("ko"))
-        lang_menu.add_command(label=self.t["lang_en"],
-                              command=lambda: self._set_language("en"))
-        menubar.add_cascade(label=self.t["menu_language"], menu=lang_menu)
-        self.root.config(menu=menubar)
+        """ttk Menubutton 기반 메뉴바를 만든다.
+
+        네이티브 tk 메뉴바는 sv_ttk 테마를 받지 않고 Windows에서 strip 색을 제어할
+        수 없어 다크 모드에서 밝게 보인다. ttk 바 + 다크색 드롭다운으로 대체한다.
+        언어/테마 변경 시 다시 호출되므로 기존 바를 파괴하고 새로 만든다(body 위로 고정).
+        """
+        t = self.t
+        dark = self.theme == "dark"
+        old = getattr(self, "_menubar", None)
+        if old is not None:
+            old.destroy()
+        bar = ttk.Frame(self.root)
+        if getattr(self, "body", None) is not None:
+            bar.pack(side="top", fill="x", before=self.body)
+        else:
+            bar.pack(side="top", fill="x")
+        self._menubar = bar
+
+        def _dropdown(items):
+            m = tk.Menu(bar, tearoff=0)
+            theme.style_menu(m, dark=dark)
+            for label, cmd in items:
+                m.add_command(label=label, command=cmd)
+            return m
+
+        file_menu = _dropdown([
+            (t["new_config"], self._new_config),
+            (t["choose_config"], self._choose_config),
+            (t["restore_key"], self._restore_key),
+        ])
+        lang_menu = _dropdown([
+            (t["lang_ko"], lambda: self._set_language("ko")),
+            (t["lang_en"], lambda: self._set_language("en")),
+        ])
+        theme_menu = _dropdown([
+            (t["theme_light"], lambda: self._set_theme("light")),
+            (t["theme_dark"], lambda: self._set_theme("dark")),
+        ])
+        # 스토리지·디바이스 관리는 메인 창 하단 패널로 이동(관리 메뉴 제거).
+        for label, menu in (
+            (t["menu_file"], file_menu),
+            (t["menu_language"], lang_menu),
+            (t["menu_theme"], theme_menu),
+        ):
+            ttk.Menubutton(
+                bar, text=label, menu=menu, direction="below",
+                style="Toolbutton",
+            ).pack(side="left", padx=(2, 0), pady=2)
 
     def _setup_tray(self) -> None:
         self.tray_icon = tray.build_icon(
@@ -99,17 +256,23 @@ class StardustApp:
             )
 
     def _hide_window(self) -> None:
+        """창 닫기(X) → 트레이로 숨김. 처음 한 번은 그 사실을 알린다.
+
+        X가 종료가 아니라는 것은 처음 보면 알 수 없다. 상태바 문구는 놓치기 쉬우므로
+        최초 1회만 배너로 알리고 그 뒤로는 조용히 숨는다.
+        """
         self.root.withdraw()
         self._set_status(self.t["tray_minimised"])
-
-    def _show_window(self) -> None:
-        self.root.deiconify()
-        self.root.lift()
+        if not prefs.flag("tray_hint_shown"):
+            prefs.save(tray_hint_shown=True)
+            self._show_banner(self.t["tray_hint"], level="info")
 
     def _quit(self) -> None:
         # 종료 시 daemon도 정지(센티넬만 즉시 생성, 대기 없음 — daemon이 ~1초 내 종료).
         if self.config_path:
             try:
+                from stardustlib.gui import actions
+
                 actions.daemon_signal_stop(self.config_path)
             except Exception:  # noqa: BLE001
                 pass
@@ -120,13 +283,120 @@ class StardustApp:
                 pass
         self.root.destroy()
 
+    # --- 제목 / 언어 ---
+
+    def _update_title(self) -> None:
+        """창 제목에 앱 이름 + 설정 파일명을 표시한다."""
+        if self.config_path:
+            name = os.path.basename(self.config_path)
+            self.root.title(f"{self.t['app_title']} — {name}")
+        else:
+            self.root.title(self.t["app_title"])
+
     def _set_language(self, lang: str) -> None:
         if lang == self.lang:
             return
         self.lang = lang
+        prefs.save(lang=lang)  # 다음 실행에도 유지
         self.t = i18n.get_text(lang)
         self.root.title(self.t["app_title"])
         self._build_menu()
+        self._rebuild_body()
+
+    # --- 위젯 구성 ---
+
+    def _build_body(self) -> None:
+        """경로 바 → 상태바 → 파일 목록·액션 툴바 / 관리 패널 분할.
+
+        위에서 아래로 경로 바, 파일 목록, 액션 툴바, 스토리지·디바이스 패널,
+        상태바가 놓인다. 액션 툴바는 파일 목록에 대한 동작이므로 목록과 같은 pane에
+        넣어 분할선을 옮겨도 목록 바로 아래에 붙어 있게 한다.
+
+        어느 컨테이너에서든 고정 바를 expand=True인 위젯보다 먼저 pack한다. pack은
+        선언 순서로 공간을 떼어 가므로, 목록을 먼저 배치하면 창이 작거나 DPI 배율이
+        높을 때 나중에 배치된 툴바가 화면 밖으로 밀린다(업로드 버튼이 사라지는 증상).
+        목록이 줄어드는 쪽이 옳다.
+        """
+        self._build_path_bar(self.body)
+        self._update_title()
+        self._build_statusbar(self.body)
+
+        # 파일 목록 + 하단 스토리지·디바이스 패널을 세로 분할(구분선 드래그로 조절).
+        paned = ttk.PanedWindow(self.body, orient="vertical")
+        paned.pack(fill="both", expand=True)
+        self._paned = paned
+
+        file_frame = ttk.Frame(paned)
+        self._build_action_toolbar(file_frame)  # 목록보다 먼저 — 하단 공간 선점
+        self._build_file_tree(file_frame)
+        paned.add(file_frame, weight=3)
+
+        mgmt_frame = ttk.Frame(paned)
+        self._mgmt_frame = mgmt_frame
+        self._build_mgmt_panel(mgmt_frame)
+        paned.add(mgmt_frame, weight=1)
+        self._place_sash(paned)
+        # ttk.PanedWindow는 pane별 minsize가 없어 드래그로 위쪽 pane을 0까지 줄일 수
+        # 있다. 드래그 중·놓을 때 하한으로 되민다.
+        paned.bind("<B1-Motion>", self._clamp_sash, add="+")
+        paned.bind("<ButtonRelease-1>", self._clamp_sash, add="+")
+
+        self._refresh_login_state()
+
+    def _clamp_sash(self, _e=None) -> None:
+        """분할선이 액션 툴바를 덮지 않도록 최소 위치로 되민다."""
+        paned = getattr(self, "_paned", None)
+        if paned is None:
+            return
+        try:
+            floor = self._toolbar.winfo_reqheight() + _MIN_LIST_HEIGHT
+            if paned.sashpos(0) < floor:
+                paned.sashpos(0, floor)
+        except tk.TclError:  # 창이 이미 닫혔거나 아직 배치 전
+            pass
+
+    def _place_sash(self, paned: ttk.PanedWindow) -> None:
+        """분할선 초기 위치를 파일 목록 쪽으로 둔다.
+
+        weight는 창 크기가 바뀔 때의 분배 비율일 뿐 초기 위치가 아니다. 그대로 두면
+        Tk가 자식의 요청 크기로 나누어, 비어 있는 관리 패널이 창 절반을 차지하고 파일
+        목록에 서너 줄만 남는다.
+        """
+        def _apply() -> None:
+            try:
+                height = paned.winfo_height()
+                if height < 100:  # 아직 배치 전 — 다음 프레임에 다시 시도
+                    paned.after(50, _apply)
+                    return
+                paned.sashpos(0, int(height * self._sash_ratio))
+            except tk.TclError:  # 창이 이미 닫혔으면 무시
+                pass
+
+        paned.after_idle(_apply)
+
+    def _save_sash_ratio(self) -> None:
+        """현재 분할선 위치를 비율로 기억한다(다음 실행·언어 전환에서 복원)."""
+        paned = getattr(self, "_paned", None)
+        if paned is None:
+            return
+        try:
+            height = paned.winfo_height()
+            if height < 100:
+                return
+            ratio = paned.sashpos(0) / height
+        except (tk.TclError, ZeroDivisionError):
+            return
+        if 0.2 <= ratio <= 0.9 and abs(ratio - self._sash_ratio) > 0.01:
+            self._sash_ratio = ratio
+            prefs.save(sash_ratio=round(ratio, 3))
+
+    def _rebuild_body(self) -> None:
+        """본문 위젯을 전부 다시 만든다(언어 전환 등 라벨 일괄 변경 시).
+
+        경로·정렬·분할선 비율·관리 패널 접힘은 인스턴스 상태이므로 재구성 후에도
+        그대로 복원된다 — 언어를 바꿨다고 보고 있던 폴더가 루트로 돌아가지 않는다.
+        """
+        self._save_sash_ratio()
         self.body.destroy()
         self.body = ttk.Frame(self.root)
         self.body.pack(fill="both", expand=True)
@@ -136,104 +406,15 @@ class StardustApp:
         else:
             self._set_status(self.t["select_config_hint"])
 
-    # --- 위젯 구성 ---
-
-    def _build_body(self) -> None:
-        t = self.t
-        top = ttk.Frame(self.body, padding=6)
-        top.pack(fill="x")
-        ttk.Button(top, text=t["new_config"], command=self._new_config).pack(side="left")
-        ttk.Button(top, text=t["choose_config"], command=self._choose_config).pack(side="left", padx=4)
-        self.cfg_label = ttk.Label(top, text=self.config_path or "—")
-        self.cfg_label.pack(side="left", padx=6)
-        self.login_btn = ttk.Button(top, text=t["login"], command=self._login)
-        self.login_btn.pack(side="right")
-        self.logout_btn = ttk.Button(top, text=t["logout"], command=self._logout)
-        self.logout_btn.pack(side="right", padx=4)
-
-        dframe = ttk.Frame(self.body, padding=(6, 0))
-        dframe.pack(fill="x")
-        self.daemon_label = ttk.Label(dframe, text=t["daemon_unknown"])
-        self.daemon_label.pack(side="left")
-        self.daemon_start_btn = ttk.Button(dframe, text=t["daemon_start"], command=self._daemon_start)
-        self.daemon_start_btn.pack(side="left", padx=4)
-        self.daemon_stop_btn = ttk.Button(dframe, text=t["daemon_stop"], command=self._daemon_stop)
-        self.daemon_stop_btn.pack(side="left")
-        ttk.Button(dframe, text=t["devices"], command=self._devices).pack(side="right")
-        ttk.Button(dframe, text=t["storage"], command=self._sources).pack(side="right", padx=4)
-
-        pframe = ttk.Frame(self.body, padding=6)
-        pframe.pack(fill="x")
-        ttk.Button(pframe, text=t["up"], command=self._up).pack(side="left")
-        self.path_var = tk.StringVar(value=self.vpath)
-        entry = ttk.Entry(pframe, textvariable=self.path_var)
-        entry.pack(side="left", fill="x", expand=True, padx=6)
-        entry.bind("<Return>", lambda _e: self._go())
-        ttk.Button(pframe, text=t["go"], command=self._go).pack(side="left")
-        ttk.Button(pframe, text=t["refresh"], command=self.refresh).pack(side="left", padx=4)
-
-        cols = ("type", "name", "size", "owner", "backup")
-        self.tree = ttk.Treeview(self.body, columns=cols, show="headings", selectmode="extended")
-        for c, head, w in (
-            ("type", t["col_type"], 60), ("name", t["col_name"], 320),
-            ("size", t["col_size"], 100), ("owner", t["col_owner"], 90),
-            ("backup", t["col_backup"], 110),
-        ):
-            self.tree.heading(c, text=head)
-            self.tree.column(c, width=w, anchor="w")
-        self.tree.pack(fill="both", expand=True, padx=6)
-        self.tree.bind("<Double-1>", self._on_double)
-
-        tb = ttk.Frame(self.body, padding=6)
-        tb.pack(fill="x")
-        for text, cmd in (
-            (t["upload"], self._upload), (t["download"], self._download),
-            (t["mkdir"], self._mkdir), (t["delete"], self._delete),
-            (t["move"], self._move), (t["copy"], self._copy),
-        ):
-            ttk.Button(tb, text=text, command=cmd).pack(side="left", padx=2)
-
-        self.status = ttk.Label(self.body, text="", relief="sunken", anchor="w", padding=4)
-        self.status.pack(fill="x", side="bottom")
-
-        self._refresh_login_state()
-        self._set_daemon_buttons(None)
-
     # --- 워커 브리지 ---
 
     def _tick(self) -> None:
         self.worker.poll()
         self.root.after(80, self._tick)
 
-    # --- 메타데이터 변경 감지 → 자동 새로고침 ---
-
-    def _mark_meta_seen(self) -> None:
-        """현재 메타데이터 mtime을 '본 것'으로 기록한다(자동 새로고침 기준점)."""
-        if self.config_path:
-            try:
-                self._last_meta_mtime = actions.metadata_mtime(self.config_path)
-            except Exception:  # noqa: BLE001
-                pass
-
-    def _poll_meta(self) -> None:
-        """daemon이 메타데이터를 갱신(동기화 등)하면 목록을 자동 새로고침한다.
-
-        목록만 가볍게 갱신(counts=False)해 삭제/추가가 수동 새로고침 없이 반영된다.
-        백업 수(온라인 조회)는 수동 새로고침에서만 갱신한다.
-        """
-        try:
-            if self.config_path and self._logged_in():
-                m = actions.metadata_mtime(self.config_path)
-                if m > self._last_meta_mtime:
-                    self._last_meta_mtime = m
-                    self.refresh(counts=False)
-        except Exception:  # noqa: BLE001 — 폴링 실패는 무시
-            pass
-        self.root.after(3000, self._poll_meta)
-
     def _submit(self, fn, on_ok=None, busy: str | None = None) -> None:
         if not self.config_path:
-            messagebox.showwarning(self.t["app_title"], self.t["need_config"])
+            self._show_banner(self.t["need_config"], level="warning")
             return
         self._set_status(busy or self.t["busy_browse"])
 
@@ -243,489 +424,33 @@ class StardustApp:
                 if on_ok:
                     on_ok(payload)
             else:
+                # 실패는 모달 대신 배너로 알린다 — 실패가 이어질 때 확인 버튼만
+                # 반복해 누르게 만들지 않는다.
                 self._set_status(self.t["err_status"].format(msg=payload))
-                messagebox.showerror(self.t["err"], str(payload))
+                self._show_banner(str(payload))
 
         self.worker.submit(fn, done)
-
-    def _set_status(self, text: str) -> None:
-        self.status.config(text=text)
 
     @staticmethod
     def _enable(btn, on: bool) -> None:
         btn.state(["!disabled"] if on else ["disabled"])
 
-    def _refresh_login_state(self) -> None:
-        """로그인 여부에 따라 로그인/로그아웃 버튼 활성 상태를 갱신한다."""
-        if not self.config_path:
-            self._enable(self.login_btn, False)
-            self._enable(self.logout_btn, False)
-            return
-        try:
-            logged = actions.is_logged_in(self.config_path)
-        except Exception:  # noqa: BLE001
-            self._enable(self.login_btn, False)
-            self._enable(self.logout_btn, False)
-            return
-        self._enable(self.login_btn, not logged)
-        self._enable(self.logout_btn, logged)
+    @staticmethod
+    def make_modal(win: tk.Toplevel, parent: tk.Misc) -> None:
+        """창을 모달로 만든다 — 닫기 전까지 parent(메인 창) 입력을 차단한다.
 
-    def _set_daemon_buttons(self, running) -> None:
-        """daemon 상태(running True/False, None=미상/설정없음)에 따라 시작/정지 버튼."""
-        if running is None:
-            self._enable(self.daemon_start_btn, False)
-            self._enable(self.daemon_stop_btn, False)
-            return
-        self._enable(self.daemon_start_btn, not running)
-        self._enable(self.daemon_stop_btn, running)
+        grab_set은 창이 아직 보이지 않으면 TclError(window not viewable)를 낼 수
+        있으므로, 보일 때까지 지연 재시도한다. 창이 닫히면 grab은 자동 해제된다.
+        """
+        win.transient(parent)
 
-    # --- 설정 ---
-
-    def _new_config(self) -> None:
-        import socket
-
-        t = self.t
-        base = filedialog.askdirectory(title=t["nc_pick_dir"])
-        if not base:
-            return
-        server_url = simpledialog.askstring(
-            t["new_config"], t["nc_server"],
-            initialvalue="https://stardustfs.noizze.net",
-        )
-        if server_url is None:
-            return
-        device_name = simpledialog.askstring(
-            t["new_config"], t["nc_device"], initialvalue=socket.gethostname()
-        )
-        if not device_name:
-            return
-        generate_key = messagebox.askyesno(t["nc_key_title"], t["nc_key_q"])
-
-        def make():
-            return actions.create_config(
-                base, server_url.strip() or None, device_name.strip(),
-                generate_key=generate_key,
-            )
-
-        def done(ok, payload):
-            if not ok:
-                messagebox.showerror(t["err"], str(payload))
-                return
-            self.config_path = payload
-            self.cfg_label.config(text=payload)
-            self.vpath = "/"
-            self.path_var.set("/")
-            self._auto_started = False
-            self.worker.submit(lambda: actions.invalidate(None), lambda *_a: None)
-            self.refresh()
-            self._refresh_daemon()
-            self._refresh_login_state()
-            messagebox.showinfo(
-                t["new_config"],
-                t["nc_done_new"] if generate_key else t["nc_done_restore"],
-            )
-
-        self._set_status(t["nc_busy"])
-        self.worker.submit(make, done)
-
-    def _choose_config(self) -> None:
-        path = filedialog.askopenfilename(
-            title=self.t["choose_config"],
-            filetypes=[("JSON", "*.json"), ("*", "*.*")],
-        )
-        if path:
-            self.config_path = path
-            self.cfg_label.config(text=path)
-            self.vpath = "/"
-            self.path_var.set("/")
-            self._auto_started = False
-            self.worker.submit(lambda: actions.invalidate(None), lambda *_a: None)
-            self.refresh()
-            self._refresh_daemon()
-            self._refresh_login_state()
-
-    # --- 탐색 ---
-
-    def refresh(self, counts: bool = True) -> None:
-        self.vpath = self.path_var.get() or "/"
-        if not self.config_path:
-            self._populate([])
-            self._set_status(self.t["select_config_hint"])
-            return
-        # 로그인하지 않았으면 파일 목록을 보여주지 않는다(코어 초기화도 하지 않음).
-        if not self._logged_in():
-            self._populate([])
-            self._set_status(self.t["login_required"])
-            return
-        cfg = self.config_path
-        vp = self.vpath
-        self._submit(lambda: actions.browse(cfg, vp),
-                     lambda d: self._show_browse(d, counts),
-                     self.t["busy_browse"])
-
-    def _logged_in(self) -> bool:
-        if not self.config_path:
-            return False
-        try:
-            return actions.is_logged_in(self.config_path)
-        except Exception:  # noqa: BLE001
-            return False
-
-    def _after_write(self) -> None:
-        """쓰기 작업 후: 캐시 세션 무효화(용량 갱신) + 새로고침."""
-        cfg = self.config_path
-        if cfg:
-            self.worker.submit(lambda: actions.invalidate(cfg), lambda *_a: None)
-        self.refresh()
-
-    def _backup_label(self, status: str) -> str:
-        """로컬 replication_status를 표시 라벨로 변환한다."""
-        if status == "replicated":
-            return self.t["bk_done"]
-        if status == "pending":
-            return self.t["bk_pending"]
-        return self.t["bk_none"]
-
-    def _populate(self, rows: list[dict]) -> None:
-        self.tree.delete(*self.tree.get_children())
-        self._rows = {}
-        for r in rows:
-            size = _human(r["size"]) if r["type"] == "file" else ""
-            backup = self._backup_label(r.get("backup", "")) if r["type"] == "file" else ""
-            iid = self.tree.insert(
-                "", "end",
-                values=(r["type"], r["name"], size, r["owner"], backup),
-            )
-            self._rows[iid] = r
-
-    def _show_browse(self, d: dict, counts: bool = True) -> None:
-        self._populate(d["rows"])
-        self._set_status(self.t["cap"].format(
-            used=_human(d["used"]), total=_human(d["total"]),
-            avail=_human(d["available"]), pending=d["pending"],
-        ))
-        # 방금 본 메타데이터 시점을 기록(자동 새로고침이 즉시 재발동하지 않도록).
-        self._mark_meta_seen()
-        if not counts:
-            return
-        # 로컬 상태가 pending/replicated인 파일만 실제 복제본 수를 백그라운드 조회해
-        # 병기한다. none(미백업) 뿐이면 서버 조회를 생략한다(불필요한 초기화/호출 방지).
-        # (조용한 보강 — worker 콜백은 (ok, payload) 시그니처, 실패 시 상태만 유지)
-        names = [
-            r["name"] for r in d["rows"]
-            if r["type"] == "file" and r.get("backup") in ("pending", "replicated")
-        ]
-        if names and self._logged_in():
-            cfg, vp = self.config_path, self.vpath
-            self.worker.submit(
-                lambda: actions.replica_counts(cfg, vp, names),
-                lambda ok, counts: self._apply_counts(vp, counts) if ok else None,
-            )
-
-    def _apply_counts(self, vp: str, counts: dict) -> None:
-        """replica_counts 결과를 백업 컬럼에 '상태 (online/min)'로 병기한다."""
-        if vp != self.vpath or not counts:
-            return  # 폴더가 바뀌었거나 조회 결과 없음
-        for iid, row in self._rows.items():
-            if row["type"] != "file":
-                continue
-            info = counts.get(row["name"])
-            if not info:
-                continue
-            label = self._backup_label(row.get("backup", ""))
-            text = f"{label} ({info['online']}/{info['min']})"
-            self.tree.set(iid, "backup", text)
-
-    def _selected(self) -> dict | None:
-        sel = self.tree.selection()
-        return self._rows.get(sel[0]) if sel else None
-
-    def _selected_rows(self) -> list[dict]:
-        """다중 선택된 행 목록(없으면 빈 리스트)."""
-        return [self._rows[i] for i in self.tree.selection() if i in self._rows]
-
-    def _join(self, name: str) -> str:
-        return self.vpath.rstrip("/") + "/" + name
-
-    def _on_double(self, _e) -> None:
-        row = self._selected()
-        if row and row["type"] == "dir":
-            self.path_var.set(self._join(row["name"]))
-            self.refresh()
-
-    def _up(self) -> None:
-        parent = self.vpath.rstrip("/").rsplit("/", 1)[0] or "/"
-        self.path_var.set(parent)
-        self.refresh()
-
-    def _go(self) -> None:
-        self.refresh()
-
-    # --- 전송/쓰기 ---
-
-    def _upload(self) -> None:
-        local = filedialog.askopenfilename(title=self.t["upload_pick"])
-        if not local:
-            return
-        remote = self._join(os.path.basename(local))
-        cfg = self.config_path
-        self._submit(
-            lambda: actions.put_file(cfg, local, remote),
-            lambda _n: self._after_write(),
-            self.t["uploading"].format(name=os.path.basename(local)),
-        )
-
-    def _download(self) -> None:
-        row = self._selected()
-        if not row or row["type"] != "file":
-            messagebox.showinfo(self.t["app_title"], self.t["download_pick"])
-            return
-        remote = self._join(row["name"])
-        local = filedialog.asksaveasfilename(
-            title=self.t["save_to"], initialfile=row["name"]
-        )
-        if not local:
-            return
-        cfg = self.config_path
-        self._submit(
-            lambda: actions.get_file(cfg, remote, local),
-            lambda n: self._set_status(
-                self.t["download_done"].format(path=local, size=_human(n))
-            ),
-            self.t["downloading"].format(name=row["name"]),
-        )
-
-    def _mkdir(self) -> None:
-        name = simpledialog.askstring(self.t["mkdir"], self.t["mkdir_prompt"])
-        if not name:
-            return
-        cfg = self.config_path
-        path = self._join(name)
-        self._submit(lambda: actions.mkdir(cfg, path), lambda _r: self._after_write(),
-                     self.t["mkdir_busy"])
-
-    def _delete(self) -> None:
-        rows = self._selected_rows()
-        if not rows:
-            return
-        if len(rows) == 1:
-            prompt = self.t["delete_confirm"].format(name=rows[0]["name"])
-        else:
-            prompt = self.t["delete_confirm_many"].format(count=len(rows))
-        if not messagebox.askyesno(self.t["delete"], prompt):
-            return
-        cfg = self.config_path
-        items = [(self._join(r["name"]), r["type"] == "dir") for r in rows]
-        # 다중 선택도 온라인 세션 1회로 일괄 삭제 + 1회 전파.
-        self._submit(lambda: actions.remove_many(cfg, items),
-                     lambda _n: self._after_write(), self.t["delete_busy"])
-
-    def _move(self) -> None:
-        row = self._selected()
-        if not row:
-            return
-        src = self._join(row["name"])
-        dst = simpledialog.askstring(self.t["move"], self.t["move_prompt"],
-                                     initialvalue=src)
-        if not dst or dst == src:
-            return
-        cfg = self.config_path
-        self._submit(lambda: actions.move(cfg, src, dst), lambda _r: self._after_write(),
-                     self.t["move_busy"])
-
-    def _copy(self) -> None:
-        row = self._selected()
-        if not row or row["type"] != "file":
-            messagebox.showinfo(self.t["app_title"], self.t["copy_pick"])
-            return
-        src = self._join(row["name"])
-        dst = simpledialog.askstring(self.t["copy"], self.t["copy_prompt"],
-                                     initialvalue=self._join("copy-" + row["name"]))
-        if not dst:
-            return
-        cfg = self.config_path
-        self._submit(lambda: actions.copy(cfg, src, dst), lambda _r: self._after_write(),
-                     self.t["copy_busy"])
-
-    # --- 스토리지 소스 ---
-
-    def _sources(self) -> None:
-        if not self.config_path:
-            messagebox.showwarning(self.t["app_title"], self.t["need_config"])
-            return
-        t = self.t
-        cfg = self.config_path
-        win = tk.Toplevel(self.root)
-        win.title(t["sources_title"])
-        win.geometry("580x300")
-        tree = ttk.Treeview(win, columns=("id", "type", "path", "size"),
-                            show="headings")
-        for c, w in (("id", 120), ("type", 80), ("path", 290), ("size", 80)):
-            tree.heading(c, text=c)
-            tree.column(c, width=w)
-        tree.pack(fill="both", expand=True)
-
-        def reload():
-            tree.delete(*tree.get_children())
-            for s in actions.list_sources(cfg):
-                size = (_human(s["size"]) if s.get("type") == "loopback"
-                        and s.get("size") else "")
-                tree.insert("", "end", values=(
-                    s.get("id"), s.get("type"), s.get("path"), size))
-
-        def add_dir():
-            d = filedialog.askdirectory(title=t["src_pick_dir"])
-            if not d:
-                return
+        def _grab() -> None:
             try:
-                actions.add_source(cfg, "directory", d)
-            except Exception as e:  # noqa: BLE001
-                messagebox.showerror(t["err"], str(e))
-                return
-            reload()
-            self.refresh()
+                win.grab_set()
+            except tk.TclError:
+                win.after(50, _grab)
 
-        def add_loop():
-            path = filedialog.asksaveasfilename(
-                title=t["src_loop_path"], defaultextension=".img")
-            if not path:
-                return
-            mb = simpledialog.askinteger("loopback", t["src_loop_size_prompt"],
-                                         initialvalue=100, minvalue=10)
-            if not mb:
-                return
-            try:
-                actions.add_source(cfg, "loopback", path, size=mb * 1024 * 1024)
-            except Exception as e:  # noqa: BLE001
-                messagebox.showerror(t["err"], str(e))
-                return
-            reload()
-            self.refresh()
-
-        def remove():
-            sel = tree.selection()
-            if not sel:
-                return
-            sid = tree.item(sel[0], "values")[0]
-            if not messagebox.askyesno(
-                t["src_remove"], t["src_remove_confirm"].format(id=sid)
-            ):
-                return
-            actions.remove_source(cfg, sid)
-            reload()
-            self.refresh()
-
-        bar = ttk.Frame(win, padding=6)
-        bar.pack(fill="x")
-        ttk.Button(bar, text=t["src_add_dir"], command=add_dir).pack(side="left")
-        ttk.Button(bar, text=t["src_add_loop"], command=add_loop).pack(side="left", padx=4)
-        ttk.Button(bar, text=t["src_remove"], command=remove).pack(side="left")
-        ttk.Button(bar, text=t["close"], command=win.destroy).pack(side="right")
-        reload()
-
-    # --- 디바이스 ---
-
-    def _devices(self) -> None:
-        cfg = self.config_path
-        self._submit(lambda: actions.devices_list(cfg), self._show_devices,
-                     self.t["devices_busy"])
-
-    def _show_devices(self, devs: list[dict]) -> None:
-        t = self.t
-        win = tk.Toplevel(self.root)
-        win.title(t["devices_title"])
-        win.geometry("440x260")
-        tree = ttk.Treeview(win, columns=("id", "name", "online", "self"),
-                            show="headings")
-        for c, w in (("id", 90), ("name", 170), ("online", 80), ("self", 60)):
-            tree.heading(c, text=c)
-            tree.column(c, width=w)
-        tree.pack(fill="both", expand=True)
-        for d in devs:
-            tree.insert("", "end", values=(
-                d["id"], d["name"],
-                t["online"] if d["online"] else t["offline"],
-                t["this_device"] if d["self"] else "",
-            ))
-
-    # --- 로그인 ---
-
-    def _login(self) -> None:
-        if not self.config_path:
-            messagebox.showwarning(self.t["app_title"], self.t["need_config"])
-            return
-        t = self.t
-        email = simpledialog.askstring(t["login"], t["login_email"])
-        if not email:
-            return
-        password = simpledialog.askstring(t["login"], t["login_password"], show="*")
-        if password is None:
-            return
-        key_pw = simpledialog.askstring(t["login"], t["login_keypw"], show="*") or None
-        cfg = self.config_path
-        self._submit(
-            lambda: actions.login(cfg, email, password, key_pw),
-            lambda _r: self._after_login(t["login_ok"].format(email=email)),
-            t["login_busy"],
-        )
-
-    def _after_login(self, msg: str) -> None:
-        self._set_status(msg)
-        self._refresh_login_state()
-        self.refresh()  # 로그인 후 파일 목록 표시
-
-    def _logout(self) -> None:
-        cfg = self.config_path
-
-        def done(_r):
-            self._set_status(self.t["logout_ok"])
-            self._refresh_login_state()
-            self.refresh()  # 로그아웃 후 목록 숨김
-
-        self._submit(lambda: actions.logout(cfg), done, self.t["logout_busy"])
-
-    # --- daemon ---
-
-    def _refresh_daemon(self) -> None:
-        if self.config_path:
-            cfg = self.config_path
-            self.worker.submit(lambda: actions.daemon_status(cfg), self._on_daemon)
-        self.root.after(5000, self._refresh_daemon)
-
-    def _on_daemon(self, ok, payload) -> None:
-        if not ok:
-            self.daemon_label.config(text=self.t["daemon_unknown"])
-            self._set_daemon_buttons(None)
-            return
-        if payload.get("running"):
-            self.daemon_label.config(
-                text=self.t["daemon_running"].format(pid=payload.get("pid"))
-            )
-            self._set_daemon_buttons(True)
-        elif payload.get("stale"):
-            self.daemon_label.config(text=self.t["daemon_stale"])
-            self._set_daemon_buttons(False)
-        else:
-            self.daemon_label.config(text=self.t["daemon_stopped"])
-            self._set_daemon_buttons(False)
-            if self.config_path and not self._auto_started:
-                self._auto_started = True
-                self._set_status(self.t["daemon_starting"])
-                self._daemon_start()
-
-    def _daemon_start(self) -> None:
-        cfg = self.config_path
-        self._submit(
-            lambda: actions.daemon_start(cfg),
-            lambda pid: self._set_status(self.t["daemon_started"].format(pid=pid)),
-            self.t["daemon_start_busy"],
-        )
-
-    def _daemon_stop(self) -> None:
-        cfg = self.config_path
-        self._submit(lambda: actions.daemon_stop(cfg),
-                     lambda _r: self._set_status(self.t["daemon_stop_req"]),
-                     self.t["daemon_stop_busy"])
+        win.after(0, _grab)
 
 
 def _hide_console_if_frozen() -> None:
@@ -748,9 +473,26 @@ def _hide_console_if_frozen() -> None:
         pass
 
 
-def run_gui(config_path: str | None) -> None:
-    """GUI를 실행한다 (블로킹)."""
+def run_gui(config_path: str | None) -> int:
+    """GUI를 실행한다 (블로킹). 이미 실행 중이면 그 창을 띄우고 1을 반환한다.
+
+    GUI가 여러 개 뜨면 같은 스토리지를 다투고 각자 daemon을 감독하려 들어 서로의
+    판단을 무너뜨린다.
+    """
+    from stardustlib.single_instance import InstanceLock, gui_lock_path, request_focus
+
+    lock = InstanceLock(gui_lock_path())
+    if not lock.acquire():
+        pid = lock.holder().get("pid")
+        logger.info("StardustFS GUI가 이미 실행 중입니다 (pid=%s)", pid)
+        request_focus(lock.path)  # 먼저 뜬 창을 앞으로 끌어올린다
+        return 1
+
     _hide_console_if_frozen()
     root = tk.Tk()
-    StardustApp(root, config_path)
-    root.mainloop()
+    try:
+        StardustApp(root, config_path, instance_lock=lock)
+        root.mainloop()
+    finally:
+        lock.release()
+    return 0

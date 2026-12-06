@@ -27,6 +27,95 @@ def store_with_file(store):
     return store
 
 
+class TestReplicationStatusPropagation:
+    """set_replication_status: 값 변경 시 version 증가+pending(동기화 전파), 동일하면 no-op."""
+
+    def test_status_change_bumps_version_and_marks_pending(self, store):
+        now = time.time()
+        store.insert("/r", "src-1", "r.enc", 10, now, now, device_id="devA")
+        v0 = store.lookup("/r").version
+        store.set_replication_status("/r", "replicated")
+        meta = store.lookup("/r")
+        assert meta.replication_status == "replicated"
+        assert meta.version == v0 + 1          # 전파되도록 version 증가
+        assert meta.sync_status == "pending"    # 업로드 대상
+
+    def test_same_status_is_noop(self, store):
+        now = time.time()
+        store.insert("/r2", "src-1", "r.enc", 10, now, now, device_id="devA")
+        store.set_replication_status("/r2", "replicated")
+        v1 = store.lookup("/r2").version
+        store.set_replication_status("/r2", "replicated")  # 동일 값
+        assert store.lookup("/r2").version == v1  # churn 없음(version 불변)
+
+
+class TestV6Backfill:
+    """v6 마이그레이션: replication_status 전파 백필(일회성, 값 불변, 멱등)."""
+
+    def _force_pre_v6(self, store, now):
+        conn = store._get_conn()
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_version (id, version, migrated_at) "
+            "VALUES (1, 5, ?)", (now,)
+        )
+        conn.commit()
+
+    def test_backfill_bumps_replicated_files(self, store):
+        now = time.time()
+        store.insert("/a", "src", "p", 10, now, now, device_id="d")
+        store.set_replication_status("/a", "replicated")
+        # 이미 동기화된 상태로 가정 + schema_version을 5로 되돌림
+        conn = store._get_conn()
+        conn.execute("UPDATE files SET sync_status='synced' WHERE virtual_path='/a'")
+        conn.commit()
+        self._force_pre_v6(store, now)
+        v_before = store.lookup("/a").version
+
+        store._migrate_to_v6()
+        m = store.lookup("/a")
+        assert m.version == v_before + 1     # 전파되도록 version 증가
+        assert m.sync_status == "pending"     # 재업로드 대상
+        assert m.replication_status == "replicated"  # 값 자체는 불변
+
+        # 멱등: 재실행은 no-op(schema_version=6)
+        store._migrate_to_v6()
+        assert store.lookup("/a").version == v_before + 1
+
+    def test_backfill_skips_none(self, store):
+        now = time.time()
+        store.insert("/b", "src", "p", 10, now, now, device_id="d")  # none
+        self._force_pre_v6(store, now)
+        v = store.lookup("/b").version
+        store._migrate_to_v6()
+        assert store.lookup("/b").version == v  # none은 미변경
+
+
+class TestEviction:
+    """evicted 컬럼 + mark_evicted + list_eviction_candidates."""
+
+    def test_mark_evicted_and_lookup(self, store):
+        now = time.time()
+        store.insert("/e", "src-1", "e.enc", 100, now, now, device_id="devA")
+        assert store.lookup("/e").evicted is False
+        store.mark_evicted("/e")
+        meta = store.lookup("/e")
+        assert meta.evicted is True
+        # 재구체화(update)는 evicted를 해제한다
+        store.update("/e", file_size=100, modified_at=now + 1)
+        assert store.lookup("/e").evicted is False
+
+    def test_candidates_only_replicated_non_evicted_oldest_first(self, store):
+        store.insert("/a", "src-1", "a.enc", 10, 1.0, 1.0, device_id="devA")
+        store.insert("/b", "src-1", "b.enc", 10, 2.0, 2.0, device_id="devA")
+        store.insert("/c", "src-1", "c.enc", 10, 3.0, 3.0, device_id="devA")
+        store.set_replication_status("/a", "replicated")
+        store.set_replication_status("/b", "replicated")
+        # /c는 none → 후보 아님
+        store.mark_evicted("/b")  # 이미 축출 → 후보 아님
+        cands = [m.virtual_path for m in store.list_eviction_candidates()]
+        assert cands == ["/a"]  # replicated·미축출만, 오래된 순
+
+
 class TestInsertDefaults:
     """insert() 시 version=1, sync_status='pending' 기본값 테스트."""
 

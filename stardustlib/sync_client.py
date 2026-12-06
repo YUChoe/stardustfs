@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -16,16 +17,20 @@ import time
 
 import httpx
 
-from stardustlib.auth_client import AuthClient
+from stardustlib import client_state
+from stardustlib.auth_client import AuthClient, revocation_hook
 from stardustlib.conflict_resolver import ConflictResolver
-from stardustlib.exceptions import KeyNotFoundError, SyncError
+from stardustlib.exceptions import (
+    CorruptServerBlobError,
+    KeyMismatchError,
+    MetadataSyncError,
+)
 from stardustlib.metadata_store import MetadataStore
 from stardustlib.models import FileMetadata
 
 logger = logging.getLogger(__name__)
 
 _REQUEST_TIMEOUT = 10.0
-_MAX_KEY_RETRIES = 3
 _MAX_UPLOAD_FAILURES = 3
 _MAX_CAS_RETRIES = 5  # 낙관적 잠금(CAS) 충돌 시 재병합·재시도 횟수
 _DEFAULT_RETENTION_DAYS = 30  # status에서 받지 못한 경우의 tombstone 보관기간 기본값
@@ -33,6 +38,15 @@ _DEFAULT_RETENTION_DAYS = 30  # status에서 받지 못한 경우의 tombstone �
 _WAIT_HTTP_TIMEOUT = 35.0
 _WAIT_RETRY_DELAY = 5.0  # 롱폴 네트워크 오류 시 재시도 간격
 _WAIT_IDLE_DELAY = 1.0  # 롱폴이 즉시 changed=false 반환 시 busy loop 방지용 최소 간격
+
+
+def _response_code(response: httpx.Response) -> str:
+    """서버 오류 본문의 ``code`` 필드(없으면 빈 문자열)."""
+    try:
+        body = response.json()
+    except ValueError:
+        return ""
+    return str(body.get("code") or "") if isinstance(body, dict) else ""
 
 
 class _WaitUnsupported(Exception):
@@ -50,7 +64,7 @@ class SyncClient:
         conflict_resolver: ConflictResolver,
         interval_seconds: int = 30,
         encryption_key: bytes | None = None,
-        jbod_manager=None,
+        storage_pool=None,
     ) -> None:
         self._auth_client = auth_client
         self._server_url = server_url.rstrip("/")
@@ -58,7 +72,7 @@ class SyncClient:
         self._conflict_resolver = conflict_resolver
         self._interval_seconds = interval_seconds
         self._encryption_key = encryption_key
-        self._jbod_manager = jbod_manager  # tombstone 전파 시 물리 파일 삭제용 (선택)
+        self._storage_pool = storage_pool  # tombstone 전파 시 물리 파일 삭제용 (선택)
         self._sync_task: asyncio.Task[None] | None = None
         self._running = False
         # 버전 롱폴링(즉시 동기화) 태스크. 서버 미지원(404) 시 비활성화.
@@ -66,14 +80,46 @@ class SyncClient:
         self._wait_enabled = True
         self._consecutive_failures = 0
         self._last_synced_version = 0
+        # 로컬 키로 서버 메타데이터를 복호화할 수 없음(InvalidTag)이 확인되면 True.
+        # 업로드·병합을 모두 멈추고 사용자의 명시적 키 복구를 기다린다.
+        self._key_mismatch = False
+        # 첫 업로드 409 처리 중 재진입 방지
+        self._creating = False
+        # 파셜(레코드) 동기화 모드. 서버가 레코드 엔드포인트를 지원하지 않으면(404)
+        # False로 낮추고 기존 전체 blob 경로를 사용한다(하위 호환).
+        self._record_mode = True
+        # record_id 파생용 subkey(지연 파생)
+        self._record_subkey: bytes | None = None
         # tombstone 보관기간(초). status 응답에서 갱신됨. 기본 30일.
         self._retention_seconds: float = _DEFAULT_RETENTION_DAYS * 86400
         # last_sync_at 보존 파일 (메타데이터 DB 외부)
         self._syncstate_path = f"{metadata_store._db_path}.syncstate.json"
-        self._client = httpx.AsyncClient(timeout=_REQUEST_TIMEOUT)
+        self._client = httpx.AsyncClient(
+            timeout=_REQUEST_TIMEOUT,
+            event_hooks={"response": [revocation_hook(auth_client)]},
+        )
 
     async def initial_sync(self) -> None:
         """시작 시 서버에서 metadata_db 다운로드 및 병합."""
+        if self._key_mismatch:
+            return
+        # 레코드 모드: 증분(since=0) 초기 다운로드 우선. 404면 전체 blob 경로로 폴백.
+        if self._record_mode:
+            try:
+                if await self._download_records():
+                    logger.info("Initial sync completed (records).")
+                    self._run_orphan_gc(startup=True)
+                    return
+                self._record_mode = False
+                logger.info("레코드 미지원(404) — 전체 blob 초기 동기화로 폴백")
+            except (httpx.TimeoutException, httpx.ConnectError) as e:
+                logger.warning(
+                    "Initial sync failed (network): %s. Using local DB.", e
+                )
+                return
+            except Exception as e:
+                logger.warning("Initial sync (records) failed: %s.", e)
+                return
         try:
             token = await self._auth_client.get_valid_token()
             response = await self._client.get(
@@ -94,7 +140,7 @@ class SyncClient:
         if response.status_code == 404:
             # 서버에 metadata가 아직 없음 — 로컬 데이터를 업로드
             logger.info("No server metadata found. Uploading local metadata.")
-            await self._force_upload()
+            await self._create_upload()
             return
 
         if response.status_code >= 400:
@@ -123,7 +169,7 @@ class SyncClient:
             "Periodic sync started (interval=%ds).", self._interval_seconds
         )
 
-    async def upload_metadata(self) -> None:
+    async def upload_metadata(self, force: bool = False) -> None:
         """로컬 metadata_db 스냅샷을 서버에 업로드 (낙관적 잠금/CAS).
 
         pending 변경사항(생성/수정/삭제 tombstone)이 없으면 업로드를 건너뛴다.
@@ -132,11 +178,34 @@ class SyncClient:
         서버 version이 그 사이 다른 디바이스에 의해 올라갔으면 409가 반환되며,
         이 경우 서버 변경을 다운로드·재병합한 뒤 재시도한다(최대 _MAX_CAS_RETRIES회).
         이로써 동시 업로드 시 한쪽 변경이 유실되는 레이스컨디션을 방지한다.
+
+        force=True이면 pending 여부와 무관하게 blob 경로로 한 번 업로드한다(첫 업로드가
+        409로 거부되어 서버 메타데이터를 병합한 직후, 로컬 전용 레코드가 남지 않게).
+        그래도 항상 ``X-Base-Version`` 조건을 보낸다(조건 없는 쓰기는 없다).
         """
+        if self._key_mismatch:
+            return
+        # 레코드 모드: 증분 업로드 우선. 404면 전체 blob 경로로 폴백.
+        if self._record_mode:
+            try:
+                if await self._upload_records():
+                    return
+                self._record_mode = False
+                logger.info("레코드 미지원(404) — 전체 blob 업로드로 폴백")
+            except (httpx.TimeoutException, httpx.ConnectError) as e:
+                self._consecutive_failures += 1
+                if self._consecutive_failures >= _MAX_UPLOAD_FAILURES:
+                    logger.error("레코드 업로드 실패 %d회: %s",
+                                 self._consecutive_failures, e)
+                return
+            except Exception as e:
+                logger.warning("레코드 업로드 오류: %s", e)
+                return
+
         db_path = self._metadata_store._db_path
 
         # pending 변경사항이 없으면 업로드 불필요 (삭제는 tombstone으로 pending에 포함됨)
-        if not self._metadata_store.get_pending_files():
+        if not force and not self._metadata_store.get_pending_files():
             return
 
         if not os.path.exists(db_path):
@@ -148,7 +217,7 @@ class SyncClient:
 
         for attempt in range(1, _MAX_CAS_RETRIES + 1):
             pending_files = self._metadata_store.get_pending_files()
-            if not pending_files:
+            if not pending_files and not force:
                 return
 
             logger.info(
@@ -194,6 +263,9 @@ class SyncClient:
                     )
                 return
 
+            if self._note_write_rejection(response):
+                return
+
             if response.status_code == 409:
                 # CAS 충돌: 다른 디바이스가 먼저 업로드함 → 다운로드·재병합 후 재시도
                 logger.info(
@@ -232,80 +304,6 @@ class SyncClient:
             _MAX_CAS_RETRIES,
         )
 
-    async def upload_key(self, encrypted_blob: bytes) -> None:
-        """암호화된 key blob을 서버에 업로드 (10초 타임아웃, 3회 재시도)."""
-        last_error: Exception | None = None
-        for attempt in range(1, _MAX_KEY_RETRIES + 1):
-            try:
-                token = await self._auth_client.get_valid_token()
-                response = await self._client.put(
-                    f"{self._server_url}/sync/key",
-                    headers={"Authorization": f"Bearer {token}"},
-                    content=encrypted_blob,
-                )
-                if response.status_code < 400:
-                    logger.info("Key uploaded successfully.")
-                    return
-                last_error = SyncError(
-                    f"Key upload failed (HTTP {response.status_code})"
-                )
-            except (httpx.TimeoutException, httpx.ConnectError) as e:
-                last_error = e
-                logger.warning(
-                    "Key upload attempt %d/%d failed: %s",
-                    attempt, _MAX_KEY_RETRIES, e,
-                )
-            except Exception as e:
-                last_error = e
-                logger.warning(
-                    "Key upload attempt %d/%d failed: %s",
-                    attempt, _MAX_KEY_RETRIES, e,
-                )
-
-        raise SyncError(
-            f"Key upload failed after {_MAX_KEY_RETRIES} retries: {last_error}"
-        )
-
-    async def download_key(self) -> bytes:
-        """서버에서 암호화된 key blob 다운로드 (10초 타임아웃, 3회 재시도)."""
-        last_error: Exception | None = None
-        for attempt in range(1, _MAX_KEY_RETRIES + 1):
-            try:
-                token = await self._auth_client.get_valid_token()
-                response = await self._client.get(
-                    f"{self._server_url}/sync/key",
-                    headers={"Authorization": f"Bearer {token}"},
-                )
-                if response.status_code == 404:
-                    raise KeyNotFoundError(
-                        "No key backup exists on server."
-                    )
-                if response.status_code < 400:
-                    logger.info("Key downloaded successfully.")
-                    return response.content
-                last_error = SyncError(
-                    f"Key download failed (HTTP {response.status_code})"
-                )
-            except KeyNotFoundError:
-                raise
-            except (httpx.TimeoutException, httpx.ConnectError) as e:
-                last_error = e
-                logger.warning(
-                    "Key download attempt %d/%d failed: %s",
-                    attempt, _MAX_KEY_RETRIES, e,
-                )
-            except Exception as e:
-                last_error = e
-                logger.warning(
-                    "Key download attempt %d/%d failed: %s",
-                    attempt, _MAX_KEY_RETRIES, e,
-                )
-
-        raise SyncError(
-            f"Key download failed after {_MAX_KEY_RETRIES} retries: "
-            f"{last_error}"
-        )
-
     def mark_dirty(self) -> None:
         """deprecated: tombstone 도입으로 삭제도 pending으로 추적되어 더 이상 불필요.
 
@@ -341,7 +339,9 @@ class SyncClient:
             return None
 
     def _record_sync_success(self) -> None:
-        """동기화 성공 시각을 syncstate 파일에 기록한다."""
+        """동기화 성공 시각을 syncstate 파일에 기록하고 쓰기 거부 상태를 지운다."""
+        db_path = self._syncstate_path[: -len(".syncstate.json")]
+        client_state.set_state(db_path, client_state.SYNC, None)
         try:
             tmp = f"{self._syncstate_path}.tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -515,16 +515,16 @@ class SyncClient:
         startup=True이면 플래그와 무관하게 1회 전체 스캔(이전 세션 정리),
         그 외에는 이번 사이클에 소유권 이전/감지가 있었을 때만 1회 스캔한다.
         """
-        jbod = self._jbod_manager
-        if jbod is None:
+        storage_pool = self._storage_pool
+        if storage_pool is None:
             return
         try:
             if startup:
-                if hasattr(jbod, "gc_orphan_files"):
-                    jbod.gc_orphan_files()
+                if hasattr(storage_pool, "gc_orphan_files"):
+                    storage_pool.gc_orphan_files()
             else:
-                if hasattr(jbod, "gc_orphan_files_if_needed"):
-                    jbod.gc_orphan_files_if_needed()
+                if hasattr(storage_pool, "gc_orphan_files_if_needed"):
+                    storage_pool.gc_orphan_files_if_needed()
         except Exception as e:
             logger.warning("orphan GC 실패(무시하고 계속): %s", e)
 
@@ -557,11 +557,39 @@ class SyncClient:
                 logger.error("Periodic sync error: %s", e)
 
     async def _merge_server_metadata(self, server_db_blob: bytes) -> None:
-        """서버에서 받은 암호화된 DB blob을 복호화 후 임시 파일로 저장하고 레코드 단위 병합."""
-        # 서버에서 받은 blob 복호화
+        """서버에서 받은 암호화된 DB blob을 복호화·읽어 레코드 단위로 병합한다."""
+        server_records, server_chunks = self._read_blob_snapshot(server_db_blob)
+
+        # 서버 DB의 청크 매니페스트도 함께 가져온다(서버 blob은 SQLite 파일 전체라
+        # file_chunks 행이 들어 있다). 읽지 않으면 수신 측에 파일 레코드만 생기고
+        # 매니페스트가 없어, 읽기가 레거시 단일 blob 경로로 빠져 잘린 내용을 돌려준다.
+        logger.info(
+            "Merge: 서버 DB에서 %d개 레코드 조회됨 (청크 매니페스트 %s)",
+            len(server_records),
+            "포함" if server_chunks is not None else "없음(구버전)",
+        )
+        for server_rec in server_records:
+            chunks = (
+                server_chunks.get(server_rec.virtual_path, [])
+                if server_chunks is not None else None
+            )
+            self._merge_record(server_rec, chunks)
+
+    def _read_blob_snapshot(
+        self, server_db_blob: bytes
+    ) -> tuple[list[FileMetadata], dict | None]:
+        """암호화된 서버 DB blob을 복호화해 (파일 레코드 목록, 청크 매니페스트)를 읽는다.
+
+        tombstone 포함. 매니페스트는 서버 DB에 file_chunks 테이블이 없으면 None이다.
+        병합과 버전 복원(``metadata_history``)이 공유한다.
+
+        Raises:
+            KeyMismatchError: AES-GCM 인증 실패(키 불일치).
+            CorruptServerBlobError: blob이 너무 짧음.
+            MetadataSyncError: 복호화된 DB를 열 수 없음.
+        """
         decrypted_blob = self._decrypt_blob(server_db_blob)
 
-        # 임시 파일에 서버 DB 저장
         tmp_fd, tmp_path = tempfile.mkstemp(suffix=".db")
         try:
             os.write(tmp_fd, decrypted_blob)
@@ -575,18 +603,18 @@ class SyncClient:
                 server_store.initialize()
             except Exception as e:
                 server_store.close()
-                from stardustlib.exceptions import KeyMismatchError
-                raise KeyMismatchError(
-                    f"서버 metadata 복호화 실패: {e}. "
-                    f"key_file이 서버에 업로드한 PC와 동일한지 확인하세요. "
-                    f"새 디바이스라면 먼저 key 복원(GET /sync/key)을 수행하세요."
+                # blob 복호화(AES-GCM 인증)는 이미 성공했다. DB 초기화 실패는 키 불일치가
+                # 아니므로 KeyMismatchError로 바꾸지 않는다.
+                raise MetadataSyncError(
+                    f"서버 metadata DB 초기화 실패: {e}"
                 ) from e
 
             # 서버 DB의 모든 파일 레코드 조회 (tombstone 포함)
             server_conn = server_store._get_conn()
             cursor = server_conn.execute(
                 "SELECT virtual_path, source_id, physical_path, file_size, "
-                "created_at, modified_at, version, device_id, sync_status, deleted "
+                "created_at, modified_at, version, device_id, sync_status, deleted, "
+                "COALESCE(replication_status, 'none') AS replication_status "
                 "FROM files"
             )
             server_records: list[FileMetadata] = []
@@ -602,25 +630,62 @@ class SyncClient:
                     device_id=row["device_id"],
                     sync_status=row["sync_status"],
                     deleted=bool(row["deleted"]),
+                    replication_status=row["replication_status"],
                 ))
-
-            # 각 서버 레코드에 대해 로컬과 비교 병합
-            logger.info(
-                "Merge: 서버 DB에서 %d개 레코드 조회됨", len(server_records)
-            )
-            for server_rec in server_records:
-                self._merge_record(server_rec)
-
+            server_chunks = self._read_server_chunks(server_conn)
             server_store.close()
+            return server_records, server_chunks
         finally:
             # 임시 파일 정리
             try:
                 os.unlink(tmp_path)
             except OSError:
                 pass
+    @staticmethod
+    def _read_server_chunks(server_conn) -> dict | None:
+        """서버 DB(전체 blob)에서 가상 경로별 청크 매니페스트를 읽는다.
 
-    def _merge_record(self, server_rec: FileMetadata) -> None:
+        Returns:
+            {virtual_path: [ChunkRef...]}. 서버 DB에 file_chunks 테이블이 없으면
+            (청크 네이티브 이전 클라이언트가 올린 blob) None — 이 경우 로컬 매니페스트를
+            건드리지 않는다. 테이블은 있고 그 파일에 행이 없으면 빈 목록이 되어 로컬
+            매니페스트를 비운다(서버 표현이 레거시 blob이라는 뜻).
+        """
+        from stardustlib.models import ChunkRef
+
+        exists = server_conn.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type='table' AND name='file_chunks'"
+        ).fetchone()
+        if exists is None:
+            return None
+
+        result: dict = {}
+        rows = server_conn.execute(
+            "SELECT virtual_path, chunk_index, chunk_ref, source_id, "
+            "device_id, size, hash FROM file_chunks "
+            "ORDER BY virtual_path, chunk_index"
+        ).fetchall()
+        for row in rows:
+            result.setdefault(row["virtual_path"], []).append(
+                ChunkRef(
+                    index=row["chunk_index"],
+                    chunk_ref=row["chunk_ref"],
+                    source_id=row["source_id"],
+                    device_id=row["device_id"],
+                    size=row["size"],
+                    hash=row["hash"],
+                )
+            )
+        return result
+
+    def _merge_record(
+        self, server_rec: FileMetadata, chunks: list | None = None
+    ) -> None:
         """단일 레코드의 version 비교 기반 병합 로직 (tombstone 포함).
+
+        서버 레코드를 채택할 때는 청크 매니페스트도 통째로 채택한다. chunks가 None
+        이면(전체 blob 폴백 경로) 로컬 매니페스트를 그대로 둔다.
 
         병합 규칙:
         1. server_version > local_base_version AND local_version > local_base_version
@@ -639,7 +704,7 @@ class SyncClient:
                 # 로컬에 없는 삭제 레코드 — 전파할 대상 없음
                 return
             # 로컬에 없는 파일 — 서버에서 새로 추가된 파일
-            self._insert_from_server(server_rec)
+            self._insert_from_server(server_rec, chunks)
             logger.info(
                 "Merge: inserted from server: %s (version=%d)",
                 server_rec.virtual_path, server_rec.version,
@@ -666,7 +731,7 @@ class SyncClient:
                 "Merge: CONFLICT %s (server_v=%d, local_v=%d, base_v=%d)",
                 server_rec.virtual_path, server_version, local_version, local_base_version,
             )
-            self._handle_conflict(server_rec, local_rec)
+            self._handle_conflict(server_rec, local_rec, chunks)
         elif server_version > local_version:
             # 서버가 더 최신 → 서버 메타데이터로 갱신 (tombstone 전파 포함)
             if server_rec.deleted:
@@ -682,7 +747,7 @@ class SyncClient:
             # 소유권 이전 감지: 내가 소유하던 레코드가 다른 디바이스 소유로 바뀌면
             # 내 로컬 물리 파일이 orphan이 된다 → 다음 사이클에 GC 필요.
             self._detect_ownership_loss(local_rec, server_rec)
-            self._update_from_server(server_rec)
+            self._update_from_server(server_rec, chunks)
         elif local_version > server_version:
             # 로컬이 더 최신 → 다음 업로드 시 반영 (아무 작업 안 함)
             pass
@@ -697,30 +762,31 @@ class SyncClient:
 
         로컬 레코드가 이 디바이스 소유였는데(local device_id == 내 device_id),
         서버 레코드에서 다른 디바이스 소유로 바뀌었다면, 내 로컬 물리 파일은 더
-        이상 metadata가 가리키지 않는 orphan이 된다. JBODManager에 GC 필요
+        이상 metadata가 가리키지 않는 orphan이 된다. StoragePool에 GC 필요
         플래그를 세운다(다음 사이클 1회 스캔).
         """
-        jbod = self._jbod_manager
-        if jbod is None:
+        storage_pool = self._storage_pool
+        if storage_pool is None:
             return
-        my_device = getattr(jbod, "device_id", None)
+        my_device = getattr(storage_pool, "device_id", None)
         if my_device is None:
             return
         if server_rec.deleted:
             return  # 삭제는 기존 tombstone 물리 삭제 경로가 처리
         if local_rec.device_id == my_device and server_rec.device_id != my_device:
-            jbod.mark_gc_needed()
+            storage_pool.mark_gc_needed()
 
     def _handle_conflict(
-        self, server_rec: FileMetadata, local_rec: FileMetadata
+        self, server_rec: FileMetadata, local_rec: FileMetadata,
+        chunks: list | None = None,
     ) -> None:
         """충돌 처리: conflict copy 생성 후 서버 메타데이터를 원본에 적용."""
         try:
             conflict_path = self._conflict_resolver.resolve_conflict(
                 server_rec.virtual_path, server_rec.version
             )
-            # 서버 메타데이터를 원본 경로에 삽입
-            self._insert_from_server(server_rec)
+            # 서버 메타데이터를 원본 경로에 삽입(청크 매니페스트도 함께 채택)
+            self._insert_from_server(server_rec, chunks)
             logger.info(
                 "Conflict resolved: %s → conflict copy: %s",
                 server_rec.virtual_path, conflict_path,
@@ -731,7 +797,33 @@ class SyncClient:
                 server_rec.virtual_path, e,
             )
 
-    def _insert_from_server(self, server_rec: FileMetadata) -> None:
+    def _adopt_chunks(
+        self, virtual_path: str, chunks: list | None, deleted: bool = False
+    ) -> None:
+        """서버 레코드의 청크 매니페스트를 통째로 채택한다.
+
+        chunks가 None이면(전체 blob 폴백 경로) 로컬 매니페스트를 건드리지 않는다.
+        빈 목록이면 서버 표현이 레거시 통짜 blob이라는 뜻이므로 로컬 매니페스트를
+        비운다(표현 불일치 방지).
+
+        tombstone(deleted) 레코드는 매니페스트를 복원하지 않고 비운다. 물리 블록이
+        이미 삭제됐으므로 지워진 청크를 가리키는 매니페스트가 남으면 안 된다.
+        """
+        if chunks is None:
+            return
+        if deleted:
+            self._metadata_store.delete_chunks(virtual_path)
+            self._metadata_store.commit()
+            return
+        if chunks:
+            self._metadata_store.put_chunks(virtual_path, chunks)
+        else:
+            self._metadata_store.delete_chunks(virtual_path)
+        self._metadata_store.commit()
+
+    def _insert_from_server(
+        self, server_rec: FileMetadata, chunks: list | None = None
+    ) -> None:
         """서버 레코드를 로컬 DB에 삽입 (이미 존재하면 갱신). tombstone 포함."""
         existing = self._metadata_store.lookup_any(server_rec.virtual_path)
         deleted_val = 1 if server_rec.deleted else 0
@@ -741,7 +833,8 @@ class SyncClient:
             conn.execute(
                 "UPDATE files SET source_id = ?, physical_path = ?, "
                 "file_size = ?, created_at = ?, modified_at = ?, "
-                "version = ?, device_id = ?, sync_status = 'synced', deleted = ? "
+                "version = ?, device_id = ?, sync_status = 'synced', deleted = ?, "
+                "replication_status = ? "
                 "WHERE virtual_path = ?",
                 (
                     server_rec.source_id,
@@ -752,6 +845,7 @@ class SyncClient:
                     server_rec.version,
                     server_rec.device_id,
                     deleted_val,
+                    server_rec.replication_status,
                     server_rec.virtual_path,
                 ),
             )
@@ -762,8 +856,9 @@ class SyncClient:
             conn.execute(
                 "INSERT INTO files "
                 "(virtual_path, source_id, physical_path, file_size, "
-                "created_at, modified_at, version, device_id, sync_status, deleted) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'synced', ?)",
+                "created_at, modified_at, version, device_id, sync_status, deleted, "
+                "replication_status) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'synced', ?, ?)",
                 (
                     server_rec.virtual_path,
                     server_rec.source_id,
@@ -774,25 +869,28 @@ class SyncClient:
                     server_rec.version,
                     server_rec.device_id,
                     deleted_val,
+                    server_rec.replication_status,
                 ),
             )
             conn.commit()
+        self._adopt_chunks(
+            server_rec.virtual_path, chunks, server_rec.deleted
+        )
 
-    def _update_from_server(self, server_rec: FileMetadata) -> None:
+    def _update_from_server(
+        self, server_rec: FileMetadata, chunks: list | None = None
+    ) -> None:
         """서버 메타데이터로 로컬 레코드를 갱신. tombstone(deleted) 전파 포함.
 
         서버 레코드가 tombstone이면 로컬 물리 파일도 삭제한다.
         """
-        # tombstone 전파 시 물리 파일 삭제 (JBODManager 참조가 있을 때만)
-        if server_rec.deleted and self._jbod_manager is not None:
+        # tombstone 전파 시 물리 파일 삭제 (StoragePool 참조가 있을 때만)
+        if server_rec.deleted and self._storage_pool is not None:
             local_rec = self._metadata_store.lookup(server_rec.virtual_path)
             if local_rec is not None:
                 try:
-                    source = self._jbod_manager._get_source_by_id(
-                        local_rec.source_id
-                    )
-                    if source is not None and source.is_active:
-                        source.delete(local_rec.physical_path)
+                    # 청크 표현이면 청크 전부를, 레거시면 단일 블록을 지운다.
+                    self._storage_pool._delete_local_blocks(local_rec)
                 except FileNotFoundError:
                     pass
                 except Exception as e:
@@ -805,7 +903,8 @@ class SyncClient:
         conn.execute(
             "UPDATE files SET source_id = ?, physical_path = ?, "
             "file_size = ?, modified_at = ?, "
-            "version = ?, device_id = ?, sync_status = 'synced', deleted = ? "
+            "version = ?, device_id = ?, sync_status = 'synced', deleted = ?, "
+            "replication_status = ? "
             "WHERE virtual_path = ?",
             (
                 server_rec.source_id,
@@ -815,15 +914,25 @@ class SyncClient:
                 server_rec.version,
                 server_rec.device_id,
                 1 if server_rec.deleted else 0,
+                server_rec.replication_status,
                 server_rec.virtual_path,
             ),
         )
         conn.commit()
+        self._adopt_chunks(
+            server_rec.virtual_path, chunks, server_rec.deleted
+        )
 
-    async def _force_upload(self) -> None:
-        """pending 여부와 관계없이 로컬 metadata_db를 서버에 강제 업로드한다."""
+    async def _create_upload(self) -> None:
+        """서버에 메타데이터가 없을 때의 첫 업로드(생성 전용, ``X-Base-Version: 0``).
+
+        pending 여부와 무관하게 로컬 metadata_db를 올린다. 두 기기가 동시에 404를 보고
+        올려도 서버의 통합 카운터 CAS로 하나만 성공한다. 409(이미 있음/충돌)를 받은 쪽은
+        서버 메타데이터를 받아 병합한 뒤, pending 여부와 무관하게 CAS 업로드를 한 번
+        수행해 로컬 전용 레코드가 남지 않게 한다. 조건 헤더 없는 PUT은 보내지 않는다.
+        """
         db_path = self._metadata_store._db_path
-        if not os.path.exists(db_path):
+        if not os.path.exists(db_path) or self._key_mismatch:
             return
 
         try:
@@ -840,29 +949,251 @@ class SyncClient:
 
             response = await self._client.put(
                 f"{self._server_url}/sync/metadata",
-                headers={"Authorization": f"Bearer {token}"},
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "X-Base-Version": "0",
+                },
                 content=encrypted_blob,
             )
-            if response.status_code < 400:
-                try:
-                    resp_data = response.json()
-                    if "version" in resp_data:
-                        self._last_synced_version = resp_data["version"]
-                except Exception:
-                    pass
-                # pending → synced 갱신 (중복 업로드로 인한 version 무한 증가 방지)
-                for fm in self._metadata_store.get_pending_files():
-                    self._metadata_store.set_sync_status(fm.virtual_path, "synced")
-                self._record_sync_success()
-                logger.info("Force upload completed.")
-            else:
-                logger.warning("Force upload failed: HTTP %d", response.status_code)
         except Exception as e:
-            logger.warning("Force upload error: %s", e)
+            logger.warning("Create upload error: %s", e)
+            return
+
+        if response.status_code < 400:
+            try:
+                resp_data = response.json()
+                if "version" in resp_data:
+                    self._last_synced_version = resp_data["version"]
+            except Exception:
+                pass
+            # pending → synced 갱신 (중복 업로드로 인한 version 무한 증가 방지)
+            for fm in self._metadata_store.get_pending_files():
+                self._metadata_store.set_sync_status(fm.virtual_path, "synced")
+            self._record_sync_success()
+            logger.info("Create upload completed.")
+            return
+
+        if self._note_write_rejection(response):
+            return
+        if response.status_code == 409 and not self._creating:
+            # 다른 기기가 먼저 만들었다 → 병합 후 CAS 업로드 1회
+            logger.info("첫 업로드 409(%s) — 서버 메타데이터 병합 후 CAS 업로드",
+                        _response_code(response))
+            self._creating = True
+            try:
+                await self._download_and_merge()
+                await self.upload_metadata(force=True)
+            finally:
+                self._creating = False
+            return
+        logger.warning("Create upload failed: HTTP %d", response.status_code)
+
+    def _note_write_rejection(self, response: httpx.Response) -> bool:
+        """서버가 쓰기를 구조적으로 거부했는지(428 조건 없음, 409 mode_mismatch) 기록한다.
+
+        재시도해도 해결되지 않는 오류이므로 오류 로그와 상태 파일에 사유를 남기고 True를
+        반환한다(호출자는 업로드를 중단한다).
+        """
+        code = _response_code(response)
+        if response.status_code != 428 and code != "mode_mismatch":
+            return False
+        reason = code or "precondition_required"
+        logger.error(
+            "서버가 메타데이터 쓰기를 거부했습니다: HTTP %d %s "
+            "(클라이언트/서버 버전 또는 동기화 모드 불일치)",
+            response.status_code, reason,
+        )
+        client_state.set_state(
+            self._metadata_store._db_path, client_state.SYNC, reason,
+            f"HTTP {response.status_code}",
+        )
+        self._consecutive_failures += 1
+        return True
+
+    def _flag_key_mismatch(self) -> None:
+        """키 불일치를 기록하고 이후 동기화를 멈춘다(로컬 키는 건드리지 않는다)."""
+        if not self._key_mismatch:
+            logger.error(
+                "로컬 키로 서버 메타데이터를 복호화할 수 없습니다(키 불일치). "
+                "동기화를 중단합니다. 로컬 키는 변경하지 않았습니다. "
+                "'stardustfs key restore --replace' 로 명시적으로 복구하세요."
+            )
+        self._key_mismatch = True
+        client_state.set_state(
+            self._metadata_store._db_path, client_state.KEY, "mismatch",
+            "metadata decrypt failed",
+        )
+
+    @property
+    def key_mismatch(self) -> bool:
+        """서버 메타데이터와 로컬 키가 맞지 않아 동기화가 중단된 상태인지."""
+        return self._key_mismatch
+    # --- 파셜(레코드) 동기화 ---
+
+    def _get_record_subkey(self) -> bytes:
+        """record_id 파생용 subkey를 지연 파생하여 반환한다."""
+        if self._record_subkey is None:
+            from stardustlib.metadata_records import derive_record_subkey
+            self._record_subkey = derive_record_subkey(self._encryption_key)
+        return self._record_subkey
+
+    async def _download_records(self) -> bool:
+        """레코드 증분 다운로드 후 병합한다.
+
+        Returns:
+            레코드 미지원(404)이면 False(전체 blob 폴백 신호), 그 외 True.
+
+        네트워크 예외는 상위 호출부에서 처리하도록 전파한다.
+        """
+        token = await self._auth_client.get_valid_token()
+        resp = await self._client.get(
+            f"{self._server_url}/sync/metadata/records",
+            params={"since": self._last_synced_version},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        if resp.status_code == 404:
+            return False
+        if resp.status_code != 200:
+            logger.warning("레코드 다운로드 실패: HTTP %d", resp.status_code)
+            return True
+
+        from stardustlib.metadata_records import (
+            deserialize_chunks,
+            deserialize_metadata,
+            unpad_plaintext,
+        )
+
+        data = resp.json()
+        records = data.get("records", [])
+        for item in records:
+            encrypted = base64.b64decode(item["encrypted_record"])
+            padded = self._decrypt_blob(encrypted)
+            plaintext = unpad_plaintext(padded)
+            server_rec = deserialize_metadata(plaintext)
+            # 청크 매니페스트는 파일 레코드에 함께 실려 온다(없으면 레거시 blob).
+            self._merge_record(
+                server_rec, chunks=deserialize_chunks(plaintext)
+            )
+
+        server_version = int(
+            data.get("current_version", self._last_synced_version)
+        )
+        if server_version > self._last_synced_version:
+            self._last_synced_version = server_version
+        if records:
+            self._record_sync_success()
+            logger.info(
+                "레코드 증분 병합: %d건, version=%d",
+                len(records), server_version,
+            )
+        return True
+
+    async def _upload_records(self) -> bool:
+        """pending 레코드 증분 업로드 + 만료 tombstone purge (CAS).
+
+        base_version(last_synced_version)으로 낙관적 잠금을 적용하고, 409 충돌 시
+        증분 재다운로드·재병합 후 재시도한다.
+
+        Returns:
+            레코드 미지원(404)이면 False(전체 blob 폴백 신호), 그 외 True.
+        """
+        from stardustlib.metadata_records import (
+            pad_plaintext,
+            record_id_for,
+            serialize_metadata,
+        )
+
+        subkey = self._get_record_subkey()
+
+        for _ in range(_MAX_CAS_RETRIES):
+            pending = self._metadata_store.get_pending_files()
+            expired = self._metadata_store.list_expired_tombstones(
+                self._retention_seconds
+            )
+            purge_ids = [record_id_for(subkey, p) for p in expired]
+            if not pending and not purge_ids:
+                return True
+
+            records_payload = []
+            for fm in pending:
+                # 청크 표현이면 매니페스트를 레코드 페이로드에 함께 싣는다.
+                chunks = self._metadata_store.get_chunks(fm.virtual_path)
+                padded = pad_plaintext(serialize_metadata(fm, chunks))
+                encrypted = self._encrypt_blob(padded)
+                records_payload.append({
+                    "record_id": record_id_for(subkey, fm.virtual_path),
+                    "encrypted_record": base64.b64encode(
+                        encrypted
+                    ).decode("ascii"),
+                })
+
+            token = await self._auth_client.get_valid_token()
+            resp = await self._client.put(
+                f"{self._server_url}/sync/metadata/records",
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "base_version": self._last_synced_version,
+                    "records": records_payload,
+                    "purge_ids": purge_ids,
+                },
+            )
+            if resp.status_code == 404:
+                return False
+            if resp.status_code == 409:
+                # CAS 충돌: 서버 변경 재병합 후 재시도
+                logger.info(
+                    "레코드 CAS 충돌 (base_version=%d) — 재병합 후 재시도",
+                    self._last_synced_version,
+                )
+                handled = await self._download_records()
+                if not handled:
+                    return False
+                continue
+            if resp.status_code >= 400:
+                self._consecutive_failures += 1
+                logger.warning("레코드 업로드 실패: HTTP %d", resp.status_code)
+                return True
+
+            self._consecutive_failures = 0
+            new_version = int(resp.json().get("version", self._last_synced_version))
+            self._last_synced_version = new_version
+            for fm in pending:
+                self._metadata_store.set_sync_status(fm.virtual_path, "synced")
+            if expired:
+                self._metadata_store.purge_expired_tombstones(
+                    self._retention_seconds
+                )
+            self._record_sync_success()
+            logger.info(
+                "레코드 업로드 완료: %d건 업서트, %d건 purge, version=%d",
+                len(pending), len(purge_ids), new_version,
+            )
+            return True
+
+        logger.warning(
+            "레코드 업로드: CAS 재시도 %d회 초과, 다음 주기에 재시도",
+            _MAX_CAS_RETRIES,
+        )
+        return True
 
     async def _download_and_merge(self) -> None:
         """서버 metadata version을 확인하고, 로컬보다 높으면 다운로드하여 병합한다."""
+        if self._key_mismatch:
+            return
         logger.debug("_download_and_merge called (last_synced_version=%d)", self._last_synced_version)
+        # 레코드 모드: 증분 다운로드 우선. 404면 전체 blob 경로로 폴백.
+        if self._record_mode:
+            try:
+                if await self._download_records():
+                    return
+                self._record_mode = False
+                logger.info("레코드 미지원(404) — 전체 blob 동기화로 폴백")
+            except (httpx.TimeoutException, httpx.ConnectError) as e:
+                logger.debug("레코드 다운로드 실패(network): %s", e)
+                return
+            except Exception as e:
+                logger.debug("레코드 다운로드 실패: %s", e)
+                return
         try:
             token = await self._auth_client.get_valid_token()
 
@@ -884,8 +1215,8 @@ class SyncClient:
             if isinstance(days, int) and days > 0:
                 self._retention_seconds = days * 86400
             if server_version is None:
-                # 서버에 metadata 없음 — 로컬 데이터 강제 업로드
-                await self._force_upload()
+                # 서버에 metadata 없음 — 생성 전용(X-Base-Version: 0) 업로드
+                await self._create_upload()
                 return
 
             # 로컬 version과 비교
@@ -940,16 +1271,17 @@ class SyncClient:
         입력 형식: iv(12B) + tag(16B) + ciphertext
 
         Raises:
-            SyncError: 복호화 실패 시 (키 불일치 또는 데이터 손상).
+            KeyMismatchError: AES-GCM 인증 실패(InvalidTag)일 때만.
+            CorruptServerBlobError: blob이 너무 짧을 때.
         """
         if self._encryption_key is None:
             return encrypted
 
+        from cryptography.exceptions import InvalidTag
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
         if len(encrypted) < 28:  # 12 + 16 minimum
-            from stardustlib.exceptions import KeyMismatchError
-            raise KeyMismatchError(
+            raise CorruptServerBlobError(
                 "서버 metadata blob 크기가 최소 크기(28바이트) 미만입니다. "
                 "서버에 저장된 데이터가 손상되었거나 암호화되지 않은 "
                 "레거시 데이터입니다."
@@ -964,10 +1296,11 @@ class SyncClient:
 
         try:
             return aesgcm.decrypt(iv, ct_with_tag, None)
-        except Exception as e:
-            from stardustlib.exceptions import KeyMismatchError
+        except InvalidTag as e:
+            # AES-GCM 인증 실패만 키 불일치다.
+            self._flag_key_mismatch()
             raise KeyMismatchError(
-                f"서버 metadata 복호화 실패: {e}. "
-                f"key_file이 서버에 업로드한 PC와 동일한지 확인하세요. "
-                f"새 디바이스라면 먼저 key 복원(GET /sync/key)을 수행하세요."
+                "서버 metadata 복호화 실패(인증 태그 불일치). "
+                "key_file이 서버에 업로드한 PC와 동일한지 확인하세요. "
+                "새 디바이스라면 등록 때 키를 복원했어야 합니다."
             ) from e

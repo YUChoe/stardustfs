@@ -5,7 +5,7 @@ stardustfs.py main()이 argparse subparsers를 만들 때 add_subcommands()로 �
 
 명령은 온라인 여부로 나뉜다.
 - 오프라인: 로컬 코어만으로 동작 (df/ls/status). 동기 실행.
-- 온라인: 로그인·device 조회·동기화가 필요 (devices/get/put/rm/mkdir/mv/cp).
+- 온라인: 등록된 기기 토큰·device 조회·동기화가 필요 (devices/get/put/rm/mkdir/mv/cp).
   단일 asyncio.run 안에서 setup→op→teardown 을 수행한다.
 """
 
@@ -15,7 +15,7 @@ import asyncio
 import inspect
 import sys
 
-from stardustlib.cli import commands
+from stardustlib.cli import commands, commands_security
 from stardustlib.cli.session import CLISession
 
 # 명령 이름 → (핸들러, online 필요, 동기화 필요).
@@ -34,12 +34,14 @@ _HANDLERS = {
     "backup": (commands.cmd_backup, True, True),
     "restore": (commands.cmd_restore, True, True),
     "heal": (commands.cmd_heal, True, True),
+    "metadata": (commands_security.cmd_metadata, True, True),
 }
 
-# 인증 계열: 세션 없이 config + 자격증명 저장소로 동작. (args) -> int 코루틴.
+# 인증/키 계열: 세션 없이 config + 자격증명 저장소로 동작. (args) -> int 코루틴.
 _AUTH_HANDLERS = {
-    "login": commands.cmd_login,
+    "enroll": commands_security.cmd_enroll,
     "logout": commands.cmd_logout,
+    "key": commands_security.cmd_key,
 }
 
 
@@ -104,16 +106,43 @@ def add_subcommands(subparsers, parent=None) -> None:
     )
     p_heal.add_argument("path", help="가상 경로")
 
-    # 인증 계열
-    p_login = subparsers.add_parser("login", help="이메일/비밀번호 로그인(토큰 저장)", **kw)
-    p_login.add_argument("--email", help="이메일(미지정 시 환경변수/대화형)")
-    p_login.add_argument("--password", help="비밀번호(미지정 시 환경변수/대화형)")
-    p_login.add_argument(
-        "--key-password", dest="key_password",
-        help="마스터키 백업 암호(선택, 미지정 시 저장 안 함)",
+    # 인증 계열 — 계정 비밀번호는 다루지 않는다(웹에서 받은 1회용 등록 코드로 등록).
+    p_enroll = subparsers.add_parser(
+        "enroll", help="웹에서 받은 등록 코드로 이 기기 등록(키 생성/복원 포함)", **kw
     )
+    p_enroll.add_argument("--code", help="등록 코드 XXXX-XXXX(미지정 시 대화형)")
+    p_enroll.add_argument("--server", help="서버 URL(설정의 server.url 을 갱신)")
     subparsers.add_parser("logout", help="토큰 취소 + 자격증명 삭제", **kw)
 
+    # 키 관리(키 백업 암호는 매번 대화형으로 입력, 저장하지 않음)
+    parents = [parent] if parent is not None else []
+    p_key = subparsers.add_parser("key", help="마스터키 백업 관리", **kw)
+    key_sub = p_key.add_subparsers(dest="key_command", required=True)
+    p_restore = key_sub.add_parser(
+        "restore", help="서버 키 백업에서 키 복원", parents=parents
+    )
+    p_restore.add_argument(
+        "--replace", action="store_true",
+        help="로컬 키가 다르면 .bak-<시각>으로 보존하고 교체(확인 필요)",
+    )
+    key_sub.add_parser(
+        "rewrap", help="키 백업 암호 변경(마스터키는 그대로)", parents=parents
+    )
+    key_sub.add_parser(
+        "upgrade-backup", help="v1 키 백업을 v2 형식으로 승격", parents=parents
+    )
+
+    # 메타데이터 버전 조회/복원
+    p_meta = subparsers.add_parser("metadata", help="메타데이터 버전 조회/복원", **kw)
+    meta_sub = p_meta.add_subparsers(dest="metadata_command", required=True)
+    p_versions = meta_sub.add_parser(
+        "versions", help="서버에 보관된 버전 목록", parents=parents
+    )
+    p_versions.add_argument("--json", action="store_true", help="JSON 형식으로 출력")
+    p_mrestore = meta_sub.add_parser(
+        "restore", help="선택 버전을 새 버전으로 복원(정방향 쓰기)", parents=parents
+    )
+    p_mrestore.add_argument("--version", type=int, required=True, help="복원할 버전")
 
 def is_cli_command(command: str | None) -> bool:
     """주어진 서브커맨드가 단발 CLI 명령인지 여부."""
@@ -161,8 +190,8 @@ async def _run_online(handler, args, needs_sync: bool) -> int:
         # 온라인이 필요한데 토큰이 없거나 무효라 강등된 경우
         if not session.online:
             print(
-                "오류: 로그인이 필요합니다. 'stardustfs login --config ...'을 "
-                "먼저 실행하세요.",
+                "오류: 기기 등록이 필요합니다. 'stardustfs enroll --code XXXX-XXXX "
+                "--config ...'을 먼저 실행하세요.",
                 file=sys.stderr,
             )
             return 1

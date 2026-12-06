@@ -1,7 +1,7 @@
 """P2P 파일 서버.
 
 다른 디바이스의 파일 요청을 처리하는 aiohttp 기반 경량 HTTP 서버.
-JBODManager의 첫 번째 소스를 통해 로컬 스토리지에 접근한다.
+StoragePool의 첫 번째 소스를 통해 로컬 스토리지에 접근한다.
 """
 
 from __future__ import annotations
@@ -14,7 +14,8 @@ import httpx
 from aiohttp import web
 
 from stardustlib.auth_client import AuthClient
-from stardustlib.jbod_manager import JBODManager
+from stardustlib.peer_auth import PeerAuthorizer
+from stardustlib.storage_pool import InsufficientStorageError, StoragePool
 from stardustlib.parity_store import ParityStore, QuotaExceededError
 
 logger = logging.getLogger(__name__)
@@ -30,27 +31,46 @@ class P2PServer:
 
     def __init__(
         self,
-        jbod_manager: JBODManager,
+        storage_pool: StoragePool,
         auth_client: AuthClient,
         port: int,
         server_url: str,
         parity_store: ParityStore | None = None,
+        device_id: str | None = None,
     ) -> None:
-        self._jbod_manager = jbod_manager
+        self._storage_pool = storage_pool
         self._auth_client = auth_client
         self._port = port
         self._server_url = server_url.rstrip("/")
+        # 이 기기의 device_id. 미지정이면 auth_client(등록된 기기 토큰)의 값을 쓴다.
+        self._device_id = device_id
+        # 직접 TCP/UDP 요청의 Peer_Token 인가(holder·scope·chunk 검증 + 결과 캐시)
+        self._peer_auth = PeerAuthorizer(
+            self._server_url, self._own_device_id,
+            lambda: self._auth_client.user_id,
+        )
         # 호스트 역할: 타 사용자 청크 암호문 보관소(없으면 replica op 비활성)
         self._parity_store = parity_store
+        # 같은 사용자의 다른 device가 보낸 백업 위임을 처리할 콜백.
+        # daemon이 스케줄러 기동 후 주입한다(미주입이면 backup_announce는 503).
+        self._backup_announcer = None
         self._app: web.Application | None = None
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
 
+    def _own_device_id(self) -> str | None:
+        """Peer_Token의 holder 검증에 쓰는 이 기기의 device_id."""
+        return self._device_id or getattr(self._auth_client, "device_id", None)
+
+    def set_device_id(self, device_id: str | None) -> None:
+        """device_id를 명시 주입한다(등록 확인 후)."""
+        self._device_id = device_id
+
     @property
     def _source_root(self) -> str:
         """첫 번째 소스의 루트 경로를 반환한다."""
-        if self._jbod_manager.sources:
-            return self._jbod_manager.sources[0].path
+        if self._storage_pool.sources:
+            return self._storage_pool.sources[0].path
         return ""
 
     async def start(self) -> None:
@@ -58,12 +78,17 @@ class P2PServer:
         self._app = web.Application(client_max_size=200 * 1024 * 1024)
         self._app.router.add_post("/p2p/read", self.handle_read)
         self._app.router.add_post("/p2p/write", self.handle_write)
+        self._app.router.add_post("/p2p/write_chunk", self.handle_write_chunk)
+        self._app.router.add_post("/p2p/read_chunk", self.handle_read_chunk)
         self._app.router.add_post("/p2p/delete", self.handle_delete)
         self._app.router.add_post("/p2p/list", self.handle_list)
         self._app.router.add_post("/p2p/exists", self.handle_exists)
         self._app.router.add_post("/p2p/mkdir", self.handle_mkdir)
         self._app.router.add_post("/p2p/rmdir", self.handle_rmdir)
         self._app.router.add_post("/p2p/space", self.handle_space)
+        self._app.router.add_post(
+            "/p2p/backup_announce", self.handle_backup_announce
+        )
         # 패리티(타 사용자 청크 보관) 교차 사용자 op
         self._app.router.add_post("/p2p/replica_store", self.handle_replica_store)
         self._app.router.add_post("/p2p/replica_fetch", self.handle_replica_fetch)
@@ -119,6 +144,22 @@ class P2PServer:
         status, result = self._op_write(body)
         return web.json_response(result, status=status)
 
+    async def handle_write_chunk(self, request: web.Request) -> web.Response:
+        """POST /p2p/write_chunk: 대용량 파일 청크 쓰기."""
+        body = await self._parse_and_verify(request)
+        if isinstance(body, web.Response):
+            return body
+        status, result = self._op_write_chunk(body)
+        return web.json_response(result, status=status)
+
+    async def handle_read_chunk(self, request: web.Request) -> web.Response:
+        """POST /p2p/read_chunk: 대용량 파일 청크 읽기."""
+        body = await self._parse_and_verify(request, allow_share_token=True)
+        if isinstance(body, web.Response):
+            return body
+        status, result = self._op_read_chunk(body)
+        return web.json_response(result, status=status)
+
     async def handle_delete(self, request: web.Request) -> web.Response:
         """POST /p2p/delete: 파일 삭제."""
         body = await self._parse_and_verify(request)
@@ -167,11 +208,42 @@ class P2PServer:
         status, result = self._op_space(body)
         return web.json_response(result, status=status)
 
+    async def handle_backup_announce(self, request: web.Request) -> web.Response:
+        """POST /p2p/backup_announce: 같은 사용자 device의 백업 위임 요청."""
+        body = await self._parse_and_verify(request)
+        if isinstance(body, web.Response):
+            return body
+        status, result = self._op_backup_announce(body)
+        return web.json_response(result, status=status)
+
+    def set_backup_announcer(self, fn) -> None:
+        """백업 위임 수신 콜백을 주입한다. fn(virtual_path) -> None.
+
+        daemon이 리플리케이션 스케줄러 기동 후 주입한다. 스케줄러의 announce는
+        데몬 이벤트 루프에서 호출해야 하므로, 주입하는 쪽에서 루프 전달을 책임진다.
+        """
+        self._backup_announcer = fn
+
+    def _op_backup_announce(self, body: dict) -> tuple[int, dict]:
+        """청크를 보관한 이 device가 백업을 수행하도록 예약한다.
+
+        데이터를 갖지 않은 device가 원본을 릴레이로 당겨와 올리는 왕복 대신, 보관
+        기기에 위임하는 경로다. 실제 전송은 이 device의 백업 사이클이 수행한다.
+        """
+        if self._backup_announcer is None:
+            return 503, {"error": "Replication scheduler not enabled"}
+        virtual_path = body.get("virtual_path", "")
+        if not virtual_path:
+            return 400, {"error": "virtual_path required"}
+        self._backup_announcer(virtual_path)
+        logger.info("백업 위임 수신: %s", virtual_path)
+        return 200, {"status": "announced"}
+
     # --- 패리티(교차 사용자 청크 보관) 핸들러 ---
 
     async def handle_replica_store(self, request: web.Request) -> web.Response:
         """POST /p2p/replica_store: 타 사용자 청크 암호문 보관."""
-        result = await self._parse_and_verify_any_user(request)
+        result = await self._parse_and_verify_any_user(request, "replica_store")
         if isinstance(result, web.Response):
             return result
         body, requester = result
@@ -180,7 +252,7 @@ class P2PServer:
 
     async def handle_replica_fetch(self, request: web.Request) -> web.Response:
         """POST /p2p/replica_fetch: 보관 중인 청크를 소유자에게 반환."""
-        result = await self._parse_and_verify_any_user(request)
+        result = await self._parse_and_verify_any_user(request, "replica_fetch")
         if isinstance(result, web.Response):
             return result
         body, requester = result
@@ -189,27 +261,28 @@ class P2PServer:
 
     async def handle_replica_delete(self, request: web.Request) -> web.Response:
         """POST /p2p/replica_delete: 보관 중인 청크를 소유자 요청으로 삭제."""
-        result = await self._parse_and_verify_any_user(request)
+        result = await self._parse_and_verify_any_user(request, "replica_delete")
         if isinstance(result, web.Response):
             return result
         body, requester = result
         status, res = self._op_replica_delete(body, requester)
         return web.json_response(res, status=status)
 
-    # --- 작업 디스패치 (릴레이 워커가 인증 없이 직접 호출) ---
+    # --- 작업 디스패치 (릴레이/홀펀칭 수신) ---
 
-    def dispatch(self, op: str, payload: dict) -> tuple[int, dict]:
+    def dispatch(
+        self, op: str, payload: dict, requester_user_id: str | None = None
+    ) -> tuple[int, dict]:
         """op 이름으로 작업 로직을 실행하고 (status, result)를 반환한다.
 
-        릴레이 워커가 사용한다. 인가는 중앙 서버(릴레이)가 user_id 일치로
-        이미 보장하므로 여기서는 토큰 검증을 하지 않는다.
-        share_token이 payload에 있어도 dispatch 경로에서는 무시한다(릴레이는
-        같은 유저 디바이스 간만 허용되므로 공유 토큰 경로가 필요 없음).
+        릴레이 워커가 사용한다. 인가는 중앙 서버(릴레이)가 인증한 요청자 신원으로
+        이미 이뤄졌으므로 여기서는 토큰을 검증하지 않는다. 복제본 op의 요청자는
+        서버가 주입한 ``requester_user_id`` (ParityStore가 청크 단위로 소유자=요청자
+        인가를 집행)이며, 지정이 없으면 로컬 사용자로 본다(같은 사용자 경로).
+        share_token이 payload에 있어도 dispatch 경로에서는 무시한다.
         """
-        # 패리티(복제본) op: 릴레이는 같은 user 간만 중개하므로 요청자=로컬 user.
-        # 소유자=요청자 인가는 ParityStore가 청크 단위로 집행한다.
         if op in ("replica_store", "replica_fetch", "replica_delete"):
-            requester = self._auth_client.user_id
+            requester = requester_user_id or self._auth_client.user_id
             replica_map = {
                 "replica_store": self._op_replica_store,
                 "replica_fetch": self._op_replica_fetch,
@@ -224,12 +297,15 @@ class P2PServer:
         op_map = {
             "read": self._op_read,
             "write": self._op_write,
+            "write_chunk": self._op_write_chunk,
+            "read_chunk": self._op_read_chunk,
             "delete": self._op_delete,
             "list": self._op_list,
             "exists": self._op_exists,
             "mkdir": self._op_mkdir,
             "rmdir": self._op_rmdir,
             "space": self._op_space,
+            "backup_announce": self._op_backup_announce,
         }
         handler = op_map.get(op)
         if handler is None:
@@ -240,6 +316,51 @@ class P2PServer:
             logger.error("Relay dispatch op=%s 실패: %s", op, e, exc_info=True)
             return 500, {"error": "Internal error"}
 
+    async def dispatch_async(
+        self, op: str, payload: dict, requester_user_id: str | None = None,
+        *, via_relay: bool = False,
+    ) -> tuple[int, dict]:
+        """릴레이/홀펀칭(UDP) 수신 op 디스패치.
+
+        - 릴레이(``via_relay=True``): 서버가 인증해 주입한 ``requester_user_id`` 를 쓴다.
+          payload 토큰은 검증하지 않는다. 요청자 신원이 없으면 401. 복제본 op는
+          요청자(=소유자)를 ParityStore에 넘기고, 파일 op는 요청자가 로컬 사용자와
+          같아야 한다(서버가 같은 사용자만 중계하지만 방어적으로 확인).
+        - UDP(기본): payload의 Peer_Token을 ``_authorize_peer`` 로 검증한다. 호출자가
+          넘긴 ``requester_user_id`` 는 신뢰하지 않는다.
+        """
+        replica_map = {
+            "replica_store": self._op_replica_store,
+            "replica_fetch": self._op_replica_fetch,
+            "replica_delete": self._op_replica_delete,
+        }
+        is_replica = op in replica_map
+        if via_relay:
+            if not requester_user_id:
+                return 401, {"error": "Missing relay requester identity"}
+            requester = requester_user_id
+        else:
+            # replica 는 타 사용자 요청이 정당하므로 user 일치를 요구하지 않는다.
+            status, data = await self._peer_auth.authorize(
+                payload.get("auth_token"), op, payload.get("chunk_id"),
+                same_user=not is_replica,
+            )
+            if status != 200:
+                return status, data
+            requester = data.get("user_id")
+            if not requester:
+                return 401, {"error": "Invalid token (no user_id)"}
+
+        if is_replica:
+            try:
+                return replica_map[op](payload, requester)
+            except Exception as e:  # noqa: BLE001
+                logger.error("replica op=%s 실패: %s", op, e, exc_info=True)
+                return 500, {"error": "Internal error"}
+        # 파일 op: 같은 사용자만
+        if requester != self._auth_client.user_id:
+            return 403, {"error": "User ID mismatch"}
+        return self.dispatch(op, payload)
     # --- 작업 로직 (handle_* 와 dispatch 가 공유) ---
 
     def _op_read(self, body: dict) -> tuple[int, dict]:
@@ -266,17 +387,6 @@ class P2PServer:
 
     def _op_write(self, body: dict) -> tuple[int, dict]:
         """파일 쓰기 로직."""
-        source = self._select_source_or_error(body)
-        if isinstance(source, tuple):
-            source = self._jbod_manager.sources[0] if self._jbod_manager.sources else None
-            if source is None:
-                return 404, {"error": "No source available"}
-
-        physical_path = body.get("physical_path", "")
-        err = self._validate_path_err(physical_path, self._source_data_root(source))
-        if err is not None:
-            return err
-
         data_b64 = body.get("data", "")
         try:
             data = base64.b64decode(data_b64)
@@ -286,16 +396,99 @@ class P2PServer:
         if len(data) > MAX_WRITE_SIZE:
             return 413, {"error": "Payload too large (max 100MB)"}
 
+        # source_id가 명시되면 그 소스를, 없으면(스필오버 등 원격 쓰기) 페이로드
+        # 크기 이상의 여유가 있는 소스를 고른다. 첫 소스를 맹목적으로 고르면 작은
+        # 소스(루프백 10MiB)에서 용량 부족(500)이 난다.
+        source_id = body.get("source_id")
+        if source_id:
+            source = self._storage_pool._get_source_by_id(source_id)
+            if source is None:
+                return 404, {"error": "Source not found"}
+        else:
+            try:
+                source = self._storage_pool.select_source(len(data))
+            except InsufficientStorageError as e:
+                return 507, {"error": str(e)}
+
+        physical_path = body.get("physical_path", "")
+        err = self._validate_path_err(physical_path, self._source_data_root(source))
+        if err is not None:
+            return err
+
         # 상위 디렉토리 생성은 소스 구현에 위임한다(LoopbackSource는 동반
         # 디렉토리에 기록하며 내부에서 부모를 생성).
         source.write(physical_path, data)
-        return 200, {"bytes_written": len(data)}
+        # 사용된 소스 id를 알려준다(evacuate가 메타데이터 source_id 갱신에 사용).
+        return 200, {"bytes_written": len(data), "source_id": source.source_id}
+
+    def _op_write_chunk(self, body: dict) -> tuple[int, dict]:
+        """청크 쓰기 로직(대용량 리모트 파일).
+
+        offset=0이면 total_size 이상의 여유가 있는 소스를 선택(없으면 507)하고 파일을
+        새로 만든다. offset>0이면 직전 응답의 source_id로 소스를 확정해 그 위치에 이어
+        쓴다. 한 청크는 4 MiB라 rudp/100MB 한계 내.
+        """
+        data_b64 = body.get("data", "")
+        try:
+            data = base64.b64decode(data_b64)
+        except Exception:
+            return 400, {"error": "Invalid base64 data"}
+        if len(data) > MAX_WRITE_SIZE:
+            return 413, {"error": "Payload too large (max 100MB)"}
+
+        offset = int(body.get("offset", 0))
+        total_size = int(body.get("total_size", len(data)))
+        source_id = body.get("source_id")
+        if source_id:
+            source = self._storage_pool._get_source_by_id(source_id)
+            if source is None:
+                return 404, {"error": "Source not found"}
+        elif offset == 0:
+            try:
+                source = self._storage_pool.select_source(total_size)
+            except InsufficientStorageError as e:
+                return 507, {"error": str(e)}
+        else:
+            return 400, {"error": "offset>0 requires source_id"}
+
+        physical_path = body.get("physical_path", "")
+        err = self._validate_path_err(physical_path, self._source_data_root(source))
+        if err is not None:
+            return err
+
+        try:
+            source.write_chunk(physical_path, data, offset, total_size)
+        except OSError as e:
+            if "insufficient space" in str(e).lower():
+                return 507, {"error": str(e)}
+            raise
+        return 200, {"bytes_written": len(data), "source_id": source.source_id}
+
+    def _op_read_chunk(self, body: dict) -> tuple[int, dict]:
+        """청크 읽기 로직. offset부터 length 바이트를 b64로 반환(대용량 리모트 파일)."""
+        source = self._select_source_or_error(body)
+        if isinstance(source, tuple):
+            return source
+
+        physical_path = body.get("physical_path", "")
+        err = self._validate_path_err(physical_path, self._source_data_root(source))
+        if err is not None:
+            return err
+
+        offset = int(body.get("offset", 0))
+        length = int(body.get("length", 0))
+        try:
+            data = source.read_chunk(physical_path, offset, length)
+        except FileNotFoundError:
+            return 404, {"error": "File not found"}
+        encoded = base64.b64encode(data).decode("ascii")
+        return 200, {"data": encoded}
 
     def _op_delete(self, body: dict) -> tuple[int, dict]:
         """파일 삭제 로직."""
         source = self._select_source_or_error(body)
         if isinstance(source, tuple):
-            source = self._jbod_manager.sources[0] if self._jbod_manager.sources else None
+            source = self._storage_pool.sources[0] if self._storage_pool.sources else None
             if source is None:
                 return 404, {"error": "No source available"}
 
@@ -350,7 +543,7 @@ class P2PServer:
         """디렉토리 생성 로직."""
         source = self._select_source_or_error(body)
         if isinstance(source, tuple):
-            source = self._jbod_manager.sources[0] if self._jbod_manager.sources else None
+            source = self._storage_pool.sources[0] if self._storage_pool.sources else None
             if source is None:
                 return 404, {"error": "No source available"}
 
@@ -366,7 +559,7 @@ class P2PServer:
         """디렉토리 삭제 로직."""
         source = self._select_source_or_error(body)
         if isinstance(source, tuple):
-            source = self._jbod_manager.sources[0] if self._jbod_manager.sources else None
+            source = self._storage_pool.sources[0] if self._storage_pool.sources else None
             if source is None:
                 return 404, {"error": "No source available"}
 
@@ -384,7 +577,7 @@ class P2PServer:
 
     def _op_space(self, body: dict) -> tuple[int, dict]:
         """용량 정보 로직."""
-        source = self._jbod_manager.sources[0]
+        source = self._storage_pool.sources[0]
         return 200, {
             "available": source.get_available_space(),
             "total": source.get_total_space(),
@@ -406,14 +599,15 @@ class P2PServer:
         if len(data) > MAX_WRITE_SIZE:
             return 413, {"error": "Payload too large (max 100MB)"}
         try:
-            self._parity_store.store(chunk_id, requester, data)
+            source_id = self._parity_store.store(chunk_id, requester, data)
         except ValueError:
             return 400, {"error": "Invalid chunk_id"}
         except PermissionError:
             return 403, {"error": "Chunk owner mismatch"}
         except QuotaExceededError:
             return 507, {"error": "Insufficient storage (quota exceeded)"}
-        return 200, {"bytes_written": len(data)}
+        # 보관 소스를 함께 돌려준다 — 요청자가 카피 위치(기기+소스)로 등록한다.
+        return 200, {"bytes_written": len(data), "source_id": source_id or ""}
 
     def _op_replica_fetch(
         self, body: dict, requester: str
@@ -454,7 +648,8 @@ class P2PServer:
     ) -> dict | web.Response:
         """요청 본문을 파싱하고 인가를 검증한다.
 
-        기본 인가: auth_token JWT를 중앙 서버에 위임 검증 + user_id 일치 확인.
+        기본 인가: auth_token(Peer_Token, scope "file")을 중앙 서버에 위임 검증 +
+        holder가 이 기기인지 + user_id 일치 확인(``PeerAuthorizer``).
         allow_share_token=True이고 요청에 share_token이 있으면, user_id 일치
         검증 대신 중앙 서버에 공유 토큰을 검증 위임한다 (요청 physical_path가
         토큰에 묶인 경로와 일치해야 함).
@@ -479,23 +674,22 @@ class P2PServer:
                 return verify_result
             return body
 
-        auth_token = body.get("auth_token")
-        if not auth_token:
-            return web.json_response(
-                {"error": "Missing auth_token"}, status=401
-            )
-
-        # 중앙 서버에 토큰 검증 위임
-        verify_result = await self._verify_token(auth_token)
-        if isinstance(verify_result, web.Response):
-            return verify_result
+        # Peer_Token 검증: holder == 이 기기, scope "file", user_id == 로컬 사용자
+        status, data = await self._peer_auth.authorize(
+            body.get("auth_token"), "file"
+        )
+        if status != 200:
+            return web.json_response(data, status=status)
 
         return body
 
     async def _parse_and_verify_any_user(
-        self, request: web.Request
+        self, request: web.Request, op: str
     ) -> tuple[dict, str] | web.Response:
-        """패리티 op용: 토큰을 검증하되 user_id 일치는 요구하지 않는다.
+        """패리티 op용: 피어 토큰을 검증하되 user_id 일치는 요구하지 않는다.
+
+        holder가 이 기기이고 scope가 ``op``(replica_*)를 허용해야 하며, replica_delete는
+        토큰의 chunk_id가 요청 chunk_id와 같아야 한다.
 
         호스트는 타 사용자의 청크를 보관하므로 요청자가 로컬 사용자와 달라도
         된다. 소유자=요청자 인가는 ParityStore가 청크 단위로 집행한다.
@@ -505,13 +699,12 @@ class P2PServer:
             body = await request.json()
         except Exception:
             return web.json_response({"error": "Invalid JSON body"}, status=400)
-        auth_token = body.get("auth_token")
-        if not auth_token:
-            return web.json_response({"error": "Missing auth_token"}, status=401)
-        verify_result = await self._verify_token(auth_token, same_user=False)
-        if isinstance(verify_result, web.Response):
-            return verify_result
-        requester = verify_result.get("user_id")
+        status, data = await self._peer_auth.authorize(
+            body.get("auth_token"), op, body.get("chunk_id"), same_user=False
+        )
+        if status != 200:
+            return web.json_response(data, status=status)
+        requester = data.get("user_id")
         if not requester:
             return web.json_response(
                 {"error": "Invalid token (no user_id)"}, status=401
@@ -562,60 +755,16 @@ class P2PServer:
 
         return data
 
-    async def _verify_token(
-        self, token: str, same_user: bool = True
-    ) -> dict | web.Response:
-        """중앙 서버 POST /auth/verify로 토큰을 검증한다.
-
-        same_user=True(기본)이면 토큰의 user_id가 로컬 사용자와 일치해야 한다.
-        패리티 op처럼 타 사용자 접근이 정당한 경우 same_user=False로 호출한다.
-        성공 시 검증 결과 dict, 실패 시 에러 Response를 반환.
-        """
-        try:
-            async with httpx.AsyncClient(
-                timeout=AUTH_VERIFY_TIMEOUT
-            ) as client:
-                resp = await client.post(
-                    f"{self._server_url}/auth/verify",
-                    json={"token": token},
-                )
-        except (httpx.TimeoutException, httpx.ConnectError) as e:
-            logger.warning(
-                "Auth verification failed (server unreachable): %s", e
-            )
-            return web.json_response(
-                {"error": "Auth service unavailable"}, status=503
-            )
-
-        if resp.status_code != 200:
-            return web.json_response(
-                {"error": "Invalid or expired token"}, status=401
-            )
-
-        data = resp.json()
-        if not data.get("valid"):
-            return web.json_response(
-                {"error": "Invalid or expired token"}, status=401
-            )
-
-        # user_id 일치 확인 (패리티 op 등 교차 사용자 접근에서는 생략)
-        if same_user:
-            remote_user_id = data.get("user_id")
-            local_user_id = self._auth_client.user_id
-            if remote_user_id != local_user_id:
-                return web.json_response(
-                    {"error": "User ID mismatch"}, status=403
-                )
-
-        return data
-
     def _source_data_root(self, source) -> str:
-        """소스의 실제 데이터 루트를 반환한다.
+        """소스의 실제 데이터 루트를 반환한다(traversal 검증 기준).
 
-        LoopbackSource는 동반 디렉토리(path + '.d')에 실제 파일을 저장하므로
-        traversal 검증의 기준 루트도 그 디렉토리여야 한다. 그 외 소스는
-        source.path를 사용한다.
+        - FAT 이미지 백엔드 LoopbackSource(`_image_backed`)는 파일이 이미지 내부에
+          있어 호스트 경로 containment가 무의미하므로 ""(빈 문자열)을 반환해 검증에서
+          containment를 건너뛰게 한다(".." 검사는 유지).
+        - 그 외(레거시 동반 디렉토리 등)는 해당 루트, 기본은 source.path.
         """
+        if getattr(source, "_image_backed", False):
+            return ""
         companion = getattr(source, "_companion_dir", None)
         if companion:
             return companion
@@ -629,12 +778,12 @@ class P2PServer:
         """
         source_id = body.get("source_id")
         if source_id:
-            src = self._jbod_manager._get_source_by_id(source_id)
+            src = self._storage_pool._get_source_by_id(source_id)
             if src is None:
                 return 404, {"error": "Source not found"}
             return src
-        if self._jbod_manager.sources:
-            return self._jbod_manager.sources[0]
+        if self._storage_pool.sources:
+            return self._storage_pool.sources[0]
         return 404, {"error": "No source available"}
 
     def _validate_path_err(
@@ -652,6 +801,11 @@ class P2PServer:
         # ".." 세그먼트 검사
         if ".." in physical_path.replace("\\", "/").split("/"):
             return 400, {"error": "Path traversal detected"}
+
+        # FAT 이미지 백엔드("" 신호): 이미지가 경로를 샌드박스하므로 호스트 루트
+        # containment 검사를 건너뛴다(".." 검사는 위에서 수행).
+        if source_root == "":
+            return None
 
         # 정규화 후 소스 루트 내부인지 확인
         root = source_root if source_root is not None else self._source_root

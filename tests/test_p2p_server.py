@@ -11,9 +11,13 @@ import pytest_asyncio
 from aiohttp import web
 
 from stardustlib.auth_client import AuthClient
-from stardustlib.jbod_manager import JBODManager
+from stardustlib.storage_pool import StoragePool
 from stardustlib.p2p_server import P2PServer
 from stardustlib.storage_source import DirectorySource, LoopbackSource
+
+# 이 호스트(P2PServer)의 device_id. Peer_Token의 holder_device_id 와 같아야 인가된다.
+HOLDER = "holder-dev-1"
+ALL_SCOPES = ["file", "replica_store", "replica_fetch", "replica_delete"]
 
 
 @pytest.fixture
@@ -47,22 +51,23 @@ def mock_auth_client():
 
 
 @pytest.fixture
-def jbod_manager(directory_source, mock_metadata_store):
-    """JBODManager를 생성한다."""
-    return JBODManager(
+def storage_pool(directory_source, mock_metadata_store):
+    """StoragePool를 생성한다."""
+    return StoragePool(
         sources=[directory_source],
         metadata_store=mock_metadata_store,
     )
 
 
 @pytest.fixture
-def p2p_server(jbod_manager, mock_auth_client):
+def p2p_server(storage_pool, mock_auth_client):
     """P2PServer 인스턴스를 생성한다."""
     return P2PServer(
-        jbod_manager=jbod_manager,
+        storage_pool=storage_pool,
         auth_client=mock_auth_client,
         port=9999,
         server_url="http://localhost:8000",
+        device_id=HOLDER,
     )
 
 
@@ -88,35 +93,42 @@ async def client(app, aiohttp_client):
     return await aiohttp_client(app)
 
 
-def _mock_verify_success():
-    """토큰 검증 성공 mock을 반환한다."""
+def _peer_verify_result(
+    user_id: str = "test-user-123", holder: str = HOLDER,
+    scope=None, chunk_id=None, kind: str = "peer", exp: float | None = None,
+) -> dict:
+    """/auth/verify 가 Peer_Token에 대해 돌려주는 응답."""
+    import time as _time
+
+    return {
+        "valid": True, "kind": kind, "user_id": user_id,
+        "device_id": "requester-dev", "holder_device_id": holder,
+        "scope": ALL_SCOPES if scope is None else scope,
+        "chunk_id": chunk_id,
+        "exp": exp if exp is not None else _time.time() + 120,
+    }
+
+
+def _verify_response(data: dict):
     mock_resp = MagicMock()
     mock_resp.status_code = 200
-    mock_resp.json.return_value = {
-        "valid": True,
-        "user_id": "test-user-123",
-    }
+    mock_resp.json.return_value = data
     return mock_resp
+
+
+def _mock_verify_success():
+    """피어 토큰 검증 성공 mock을 반환한다."""
+    return _verify_response(_peer_verify_result())
 
 
 def _mock_verify_invalid():
     """토큰 검증 실패 (invalid) mock."""
-    mock_resp = MagicMock()
-    mock_resp.status_code = 200
-    mock_resp.json.return_value = {"valid": False}
-    return mock_resp
+    return _verify_response({"valid": False})
 
 
 def _mock_verify_wrong_user():
     """토큰 검증 성공이지만 user_id 불일치 mock."""
-    mock_resp = MagicMock()
-    mock_resp.status_code = 200
-    mock_resp.json.return_value = {
-        "valid": True,
-        "user_id": "other-user-456",
-    }
-    return mock_resp
-
+    return _verify_response(_peer_verify_result(user_id="other-user-456"))
 
 # --- 인증 테스트 ---
 
@@ -610,6 +622,115 @@ class TestDispatch:
         assert result["exists"] is True
 
 
+class TestDispatchAsyncReplica:
+    """dispatch_async — 교차 사용자 복제본 op의 요청자(소유자) 도출 + ParityStore 인가."""
+
+    _CHUNK = "a" * 64  # 유효한 SHA-256 형식 chunk_id
+
+    @pytest.fixture
+    def parity_server(self, directory_source, mock_auth_client, tmp_path):
+        """보관 청크는 실제 소스+DB에 놓이므로 진짜 MetadataStore를 쓴다."""
+        from stardustlib.metadata_store import MetadataStore
+        from stardustlib.parity_store import ParityStore
+
+        meta = MetadataStore(str(tmp_path / "parity-meta.db"), b"k" * 32)
+        meta.initialize()
+        pool = StoragePool(sources=[directory_source], metadata_store=meta)
+        store = ParityStore(pool, meta)
+        return P2PServer(
+            storage_pool=pool,
+            auth_client=mock_auth_client,
+            port=9999,
+            server_url="http://localhost:8000",
+            parity_store=store,
+            device_id=HOLDER,
+        )
+
+    def _set_requester(self, server, user):
+        """Peer_Token 검증 결과를 고정한다(user=None이면 검증 실패 401)."""
+        async def _verify(_token):
+            if user is None:
+                return 401, {"error": "Invalid or expired token"}
+            return 200, _peer_verify_result(user_id=user)
+        server._peer_auth._verify = _verify
+
+    @pytest.mark.asyncio
+    async def test_store_then_fetch_as_owner(self, parity_server):
+        data = base64.b64encode(b"cipher-chunk").decode("ascii")
+        self._set_requester(parity_server, "ownerA")
+        status, _ = await parity_server.dispatch_async(
+            "replica_store",
+            {"chunk_id": self._CHUNK, "data": data, "auth_token": "tokA"},
+        )
+        assert status == 200
+        status, result = await parity_server.dispatch_async(
+            "replica_fetch", {"chunk_id": self._CHUNK, "auth_token": "tokA"}
+        )
+        assert status == 200
+        assert base64.b64decode(result["data"]) == b"cipher-chunk"
+
+    @pytest.mark.asyncio
+    async def test_fetch_by_non_owner_forbidden(self, parity_server):
+        data = base64.b64encode(b"x").decode("ascii")
+        self._set_requester(parity_server, "ownerA")
+        await parity_server.dispatch_async(
+            "replica_store",
+            {"chunk_id": self._CHUNK, "data": data, "auth_token": "tokA"},
+        )
+        # 다른 요청자(소유자 불일치) → 403
+        self._set_requester(parity_server, "ownerB")
+        status, _ = await parity_server.dispatch_async(
+            "replica_fetch", {"chunk_id": self._CHUNK, "auth_token": "tokB"}
+        )
+        assert status == 403
+
+    @pytest.mark.asyncio
+    async def test_missing_token_401(self, parity_server):
+        # 토큰 검증 실패(None) → 401, ParityStore 미호출
+        self._set_requester(parity_server, None)
+        status, _ = await parity_server.dispatch_async(
+            "replica_store",
+            {"chunk_id": self._CHUNK, "data": "QQ==", "auth_token": "bad"},
+        )
+        assert status == 401
+
+    @pytest.mark.asyncio
+    async def test_file_op_same_user_delegates(self, parity_server):
+        # 파일 op는 토큰 user_id가 로컬 user(test-user-123)와 같으면 dispatch 위임.
+        self._set_requester(parity_server, "test-user-123")
+        status, result = await parity_server.dispatch_async(
+            "exists", {"physical_path": "x", "source_id": "vol1",
+                       "auth_token": "tok"}
+        )
+        assert status == 200 and result["exists"] is False
+
+    @pytest.mark.asyncio
+    async def test_file_op_other_user_forbidden(self, parity_server):
+        # 타 사용자 토큰의 파일 op는 403(임의 피어 read/write 차단).
+        self._set_requester(parity_server, "intruder")
+        status, _ = await parity_server.dispatch_async(
+            "read", {"physical_path": "x", "auth_token": "tok"}
+        )
+        assert status == 403
+
+    @pytest.mark.asyncio
+    async def test_file_op_no_token_401(self, parity_server):
+        self._set_requester(parity_server, None)
+        status, _ = await parity_server.dispatch_async("read", {"auth_token": "t"})
+        assert status == 401
+        # 토큰 필드 자체가 없어도 401(검증 호출 전에 거부)
+        status, _ = await parity_server.dispatch_async("read", {})
+        assert status == 401
+
+    @pytest.mark.asyncio
+    async def test_unknown_op_after_auth_400(self, parity_server):
+        self._set_requester(parity_server, "test-user-123")
+        status, _ = await parity_server.dispatch_async(
+            "frobnicate", {"auth_token": "tok"}
+        )
+        assert status == 400
+
+
 class TestDispatchLoopback:
     """LoopbackSource에서 dispatch가 동반 디렉토리 경로로 올바르게 동작하는지 검증.
 
@@ -624,10 +745,10 @@ class TestDispatchLoopback:
         source = LoopbackSource("loop-001", img, 10 * 1024 * 1024)
         source.initialize()
         store = MagicMock()
-        jbod = JBODManager(sources=[source], metadata_store=store)
+        storage_pool = StoragePool(sources=[source], metadata_store=store)
         auth = MagicMock(spec=AuthClient)
         auth.user_id = "u1"
-        return P2PServer(jbod, auth, 9999, "http://localhost:8000"), source
+        return P2PServer(storage_pool, auth, 9999, "http://localhost:8000"), source
 
     def test_dispatch_read_loopback(self, loopback_p2p):
         """동반 디렉토리에 기록한 파일을 dispatch read로 읽는다."""
@@ -658,3 +779,228 @@ class TestDispatchLoopback:
         )
         assert status == 200
         assert result["exists"] is True
+
+
+class TestBackupAnnounce:
+    """백업 위임 op: 청크를 보관한 device가 자기 몫을 올리게 예약한다."""
+
+    @pytest.fixture
+    def server(self, storage_pool, mock_auth_client):
+        return P2PServer(
+            storage_pool=storage_pool,
+            auth_client=mock_auth_client,
+            port=9998,
+            server_url="http://localhost:8000",
+        )
+
+    def test_announce_calls_scheduler(self, server):
+        received = []
+        server.set_backup_announcer(received.append)
+
+        status, result = server._op_backup_announce(
+            {"virtual_path": "/docs/a.txt"}
+        )
+        assert status == 200
+        assert result["status"] == "announced"
+        assert received == ["/docs/a.txt"]
+
+    def test_announce_without_scheduler_is_503(self, server):
+        status, _ = server._op_backup_announce({"virtual_path": "/a.txt"})
+        assert status == 503
+
+    def test_announce_requires_path(self, server):
+        server.set_backup_announcer(lambda _p: None)
+        status, _ = server._op_backup_announce({})
+        assert status == 400
+
+    @pytest.mark.asyncio
+    async def test_announce_via_relay_requires_same_user(self, server):
+        """릴레이/UDP 경로도 같은 사용자 토큰이어야 한다(파일 op와 동일 인가)."""
+        received = []
+        server.set_backup_announcer(received.append)
+
+        status, _ = await server.dispatch_async(
+            "backup_announce", {"virtual_path": "/a.txt"}, "intruder",
+            via_relay=True,
+        )
+        assert status == 403
+        assert received == []
+
+class TestPeerTokenAuthorization:
+    """직접 TCP/UDP 요청의 Peer_Token 인가(holder·scope·chunk·캐시) — Property P7."""
+
+    _CHUNK = "b" * 64
+
+    @pytest.fixture
+    def server(self, storage_pool, mock_auth_client, tmp_path):
+        from stardustlib.metadata_store import MetadataStore
+        from stardustlib.parity_store import ParityStore
+
+        meta = MetadataStore(str(tmp_path / "pm.db"), b"k" * 32)
+        meta.initialize()
+        pool = StoragePool(sources=storage_pool.sources, metadata_store=meta)
+        return P2PServer(
+            storage_pool=pool, auth_client=mock_auth_client, port=9999,
+            server_url="http://localhost:8000",
+            parity_store=ParityStore(pool, meta), device_id=HOLDER,
+        )
+
+    @staticmethod
+    def _verify_with(server, data):
+        calls = []
+
+        async def _verify(token):
+            calls.append(token)
+            return 200, data
+        server._peer_auth._verify = _verify
+        return calls
+
+    @pytest.mark.asyncio
+    async def test_other_holder_rejected(self, server):
+        """다른 호스트용 토큰(hd != 이 기기)은 403."""
+        self._verify_with(server, _peer_verify_result(holder="someone-else"))
+        status, _ = await server.dispatch_async(
+            "replica_fetch", {"chunk_id": self._CHUNK, "auth_token": "t"}
+        )
+        assert status == 403
+
+    @pytest.mark.asyncio
+    async def test_scope_must_allow_operation(self, server):
+        """scope 밖 op는 403: 복제 토큰으로 파일 읽기, file 토큰으로 복제 저장."""
+        self._verify_with(
+            server, _peer_verify_result(scope=["replica_store", "replica_fetch"])
+        )
+        status, _ = await server.dispatch_async(
+            "read", {"physical_path": "x", "auth_token": "t"}
+        )
+        assert status == 403
+
+        self._verify_with(server, _peer_verify_result(scope=["file"]))
+        status, _ = await server.dispatch_async(
+            "replica_store",
+            {"chunk_id": self._CHUNK, "data": "QQ==", "auth_token": "t"},
+        )
+        assert status == 403
+
+    @pytest.mark.asyncio
+    async def test_replica_delete_bound_to_chunk(self, server):
+        """replica_delete 는 토큰의 chunk_id 와 요청 chunk_id 가 같을 때만."""
+        other = "c" * 64
+        self._verify_with(
+            server, _peer_verify_result(scope=["replica_delete"], chunk_id=other)
+        )
+        status, _ = await server.dispatch_async(
+            "replica_delete", {"chunk_id": self._CHUNK, "auth_token": "t"}
+        )
+        assert status == 403
+
+        self._verify_with(
+            server,
+            _peer_verify_result(scope=["replica_delete"], chunk_id=self._CHUNK),
+        )
+        status, _ = await server.dispatch_async(
+            "replica_delete", {"chunk_id": self._CHUNK, "auth_token": "t"}
+        )
+        assert status != 403  # 인가 통과(보관 청크 없음 → 404 등)
+
+    @pytest.mark.asyncio
+    async def test_account_token_is_not_a_peer_token(self, server):
+        """계정/기기/legacy 토큰(valid 이지만 kind != peer)은 401."""
+        data = _peer_verify_result(kind="device")
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = data
+        with patch("stardustlib.peer_auth.httpx.AsyncClient") as cls:
+            client = AsyncMock()
+            client.post.return_value = resp
+            client.__aenter__ = AsyncMock(return_value=client)
+            client.__aexit__ = AsyncMock(return_value=False)
+            cls.return_value = client
+            status, _ = await server.dispatch_async(
+                "exists", {"physical_path": "x", "auth_token": "acct"}
+            )
+        assert status == 401
+
+    @pytest.mark.asyncio
+    async def test_unknown_own_device_id_denies(self, server):
+        """이 호스트가 자기 device_id 를 모르면 holder 를 검증할 수 없어 거부한다."""
+        server.set_device_id(None)
+        server._auth_client.device_id = None
+        self._verify_with(server, _peer_verify_result())
+        status, _ = await server.dispatch_async(
+            "exists", {"physical_path": "x", "auth_token": "t"}
+        )
+        assert status == 403
+
+    @pytest.mark.asyncio
+    async def test_verification_cached_until_exp(self, server):
+        """같은 토큰의 반복 사용은 exp 까지 /auth/verify 한 번으로 처리한다."""
+        from stardustlib.peer_auth import PeerAuthorizer
+
+        now = {"t": 1000.0}
+        auth = PeerAuthorizer(
+            "http://localhost:8000", lambda: HOLDER, lambda: "test-user-123",
+            clock=lambda: now["t"],
+        )
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = _peer_verify_result(exp=1100.0)
+        with patch("stardustlib.peer_auth.httpx.AsyncClient") as cls:
+            client = AsyncMock()
+            client.post.return_value = resp
+            client.__aenter__ = AsyncMock(return_value=client)
+            client.__aexit__ = AsyncMock(return_value=False)
+            cls.return_value = client
+
+            for _ in range(3):
+                status, _data = await auth.authorize("tok", "read")
+                assert status == 200
+            assert client.post.await_count == 1  # 반복 사용 허용(Q9), verify 1회
+
+            now["t"] = 1101.0  # exp 경과 → 캐시 폐기 후 서버에 다시 확인
+            await auth.authorize("tok", "read")
+            assert client.post.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_relay_uses_injected_requester_without_token(self, server):
+        """릴레이: payload에 토큰이 없어도 서버가 주입한 requester 로 복제본을 저장한다."""
+        data = base64.b64encode(b"cipher").decode("ascii")
+        status, _ = await server.dispatch_async(
+            "replica_store", {"chunk_id": self._CHUNK, "data": data},
+            "ownerA", via_relay=True,
+        )
+        assert status == 200
+        # 다른 requester 는 소유자가 아니므로 거부(ParityStore 소유자 인가)
+        status, _ = await server.dispatch_async(
+            "replica_fetch", {"chunk_id": self._CHUNK}, "ownerB", via_relay=True,
+        )
+        assert status == 403
+        status, result = await server.dispatch_async(
+            "replica_fetch", {"chunk_id": self._CHUNK}, "ownerA", via_relay=True,
+        )
+        assert status == 200 and base64.b64decode(result["data"]) == b"cipher"
+
+    @pytest.mark.asyncio
+    async def test_relay_without_requester_is_401(self, server):
+        status, _ = await server.dispatch_async(
+            "replica_fetch", {"chunk_id": self._CHUNK}, None, via_relay=True,
+        )
+        assert status == 401
+
+    @pytest.mark.asyncio
+    async def test_relay_ignores_payload_token(self, server):
+        """릴레이는 payload 의 auth_token 을 검증/사용하지 않는다."""
+        calls = self._verify_with(server, _peer_verify_result(user_id="intruder"))
+        status, _ = await server.dispatch_async(
+            "exists", {"physical_path": "x", "source_id": "vol1",
+                       "auth_token": "ignored"},
+            "test-user-123", via_relay=True,
+        )
+        assert status == 200
+        assert calls == []
+
+    @pytest.mark.asyncio
+    async def test_udp_path_does_not_trust_requester_argument(self, server):
+        """UDP(비릴레이) 경로는 호출자가 넘긴 requester 를 믿지 않고 토큰을 요구한다."""
+        status, _ = await server.dispatch_async(
+            "exists", {"physical_path": "x"}, "test-user-123",
+        )
+        assert status == 401

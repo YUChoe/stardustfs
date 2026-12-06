@@ -7,7 +7,6 @@ df/ls/status는 오프라인(로컬 코어)으로 동작하고, devices는 온�
 
 from __future__ import annotations
 
-import getpass
 import os
 import sys
 
@@ -50,8 +49,8 @@ def _short(device_id: str | None) -> str:
 
 def cmd_df(session, args) -> int:
     """총/사용/가용 용량을 출력한다 (로컬 소스 합산)."""
-    total = session.jbod.get_total_space()
-    available = session.jbod.get_available_space()
+    total = session.storage_pool.get_total_space()
+    available = session.storage_pool.get_available_space()
     used = total - available
 
     if args.json:
@@ -70,7 +69,7 @@ def cmd_ls(session, args) -> int:
     self device는 'this'로 표시한다.
     """
     base = _vpath(args.path)
-    entries = session.jbod.list_directory(base)
+    entries = session.storage_pool.list_directory(base)
     self_id = session.self_device_id
 
     def owner_of(name: str) -> str | None:
@@ -109,7 +108,7 @@ def cmd_ls(session, args) -> int:
 def cmd_status(session, args) -> int:
     """동기화 상태를 출력한다 (보류 변경 수 등, 로컬 기준)."""
     pending = session.metadata.get_pending_files()
-    total = len(session.jbod.list_directory("/"))
+    total = len(session.storage_pool.list_directory("/"))
 
     if args.json:
         print_json(
@@ -175,53 +174,14 @@ def _err(message: str) -> None:
     sys.stderr.buffer.write((message + "\n").encode("utf-8"))
 
 
-# --- 인증 계열 (login/logout) ---
+# --- 인증 계열 (logout) ---
 #
-# 세션 없이 config만으로 동작한다. login은 토큰이 없어도 실행되며, 토큰을 자격증명
-# 저장소에 기록한다. 자격증명 수집 우선순위: 플래그 > 환경변수 > 대화형 입력.
+# 세션 없이 config만으로 동작한다. 기기 등록은 commands_security.cmd_enroll 이 한다
 
 
 def _server_url_of(config) -> str | None:
     server = config.get("server")
     return server.get("url") if isinstance(server, dict) else None
-
-
-async def cmd_login(args) -> int:
-    """email/password로 로그인하여 토큰을 자격증명 저장소에 저장한다."""
-    from stardustlib.auth_client import AuthClient
-    from stardustlib.config_loader import ConfigLoader
-    from stardustlib.credential_store import CredentialStore
-    from stardustlib.exceptions import AuthenticationError
-
-    config = ConfigLoader(args.config).load()
-    server_url = _server_url_of(config)
-    if not server_url:
-        _err("오류: server.url이 설정되어 있지 않습니다(오프라인 전용 설정).")
-        return 2
-
-    email = (args.email or os.environ.get("STARDUST_EMAIL")
-             or input("Email: ").strip())
-    password = (args.password or os.environ.get("STARDUST_PASSWORD")
-                or getpass.getpass("Password: "))
-
-    store = CredentialStore(config["metadata_db"])
-    auth = AuthClient(server_url, credential_store=store)
-    try:
-        await auth.login(email, password)
-    except AuthenticationError as e:
-        _err(f"오류: 로그인 실패: {e}")
-        await auth.close()
-        return 1
-
-    # 마스터키 백업 암호(선택): 플래그 > 환경변수. 없으면 보관하지 않음.
-    key_password = args.key_password or os.environ.get("STARDUST_KEY_PASSWORD")
-    if key_password:
-        auth.set_key_password(key_password)
-
-    await auth.close()
-    echo(f"로그인 성공: {email}")
-    echo(f"자격증명 저장: {store.path}")
-    return 0
 
 
 async def cmd_logout(args) -> int:
@@ -266,7 +226,7 @@ async def cmd_put(session, args) -> int:
         return 3
 
     try:
-        session.jbod.write_file(remote, data)
+        session.storage_pool.write_file(remote, data)
     except InsufficientStorageError as e:
         _err(f"오류: 저장 공간 부족: {e}")
         return 5
@@ -285,7 +245,7 @@ async def cmd_get(session, args) -> int:
     remote = _vpath(args.remote)
     local = args.local or os.path.basename(remote.rstrip("/"))
     try:
-        data = session.jbod.read_file(remote)
+        data = session.storage_pool.read_file(remote)
     except FileNotFoundError:
         _err(f"오류: 파일을 찾을 수 없습니다: {remote}")
         return 3
@@ -309,9 +269,9 @@ async def cmd_rm(session, args) -> int:
     path = _vpath(args.path)
     try:
         if args.recursive:
-            session.jbod.delete_directory(path)
+            session.storage_pool.delete_directory(path)
         else:
-            session.jbod.delete_file(path)
+            session.storage_pool.delete_file(path)
     except FileNotFoundError:
         _err(f"오류: 없는 경로: {path}")
         return 3
@@ -327,7 +287,7 @@ async def cmd_rm(session, args) -> int:
 async def cmd_mkdir(session, args) -> int:
     """디렉토리를 생성한다 (전파)."""
     path = _vpath(args.path)
-    session.jbod.create_directory(path)
+    session.storage_pool.create_directory(path)
     await session.upload_if_online()
     echo(f"디렉토리 생성: {path}{_note_propagation(session)}")
     return 0
@@ -337,10 +297,10 @@ async def cmd_mv(session, args) -> int:
     """파일/디렉토리를 이동(이름변경)한다 (전파)."""
     src, dst = _vpath(args.src), _vpath(args.dst)
     try:
-        if session.jbod.file_exists(src):
-            session.jbod.move_file(src, dst)
+        if session.storage_pool.file_exists(src):
+            session.storage_pool.move_file(src, dst)
         else:
-            session.jbod.move_directory(src, dst)
+            session.storage_pool.move_directory(src, dst)
     except FileNotFoundError:
         _err(f"오류: 없는 경로: {src}")
         return 3
@@ -357,7 +317,7 @@ async def cmd_cp(session, args) -> int:
     """파일을 복사한다 (전파)."""
     src, dst = _vpath(args.src), _vpath(args.dst)
     try:
-        session.jbod.copy_file(src, dst)
+        session.storage_pool.copy_file(src, dst)
     except FileNotFoundError:
         _err(f"오류: 없는 파일: {src}")
         return 3
@@ -396,13 +356,13 @@ async def cmd_backup(session, args) -> int:
     if result.status == "replicated":
         echo(
             f"복제 완료: {path} — 청크 {result.chunk_count}개, "
-            f"각 ≥{result.min_replicas} 홀더"
+            f"각 {result.target_copies}카피"
         )
         return 0
     echo(
-        f"복제 미완료(pending): {path} — 청크별 복제수 "
-        f"{result.replicas_per_chunk} (목표 {result.min_replicas}). "
-        "홀더 확보 후 다시 시도하세요."
+        f"복제 미완료(pending): {path} — 청크별 카피수 "
+        f"{result.copies_per_chunk}, 기기수 {result.devices_per_chunk} "
+        f"(목표 {result.target_copies}카피). 위치 확보 후 다시 시도하세요."
     )
     return 4
 
@@ -446,7 +406,8 @@ async def cmd_heal(session, args) -> int:
     if report.status == "replicated":
         echo(
             f"재복제 완료: {path} — 청크 {report.chunk_count}개, "
-            f"복구 {report.repaired}개, 각 ≥{report.min_replicas} 홀더"
+            f"보충 {report.repaired}개, 이전 {report.relocated}개, "
+            f"각 {report.target_copies}카피"
         )
         return 0
     echo(

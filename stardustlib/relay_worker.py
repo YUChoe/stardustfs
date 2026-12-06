@@ -3,8 +3,9 @@
 인바운드 연결을 받을 수 없는 디바이스가 중앙 서버에 long-poll로 대기하여,
 자신 앞으로 온 릴레이 요청을 받아 로컬에서 처리하고 결과를 서버에 올린다.
 
-P2PServer.dispatch(op, payload)로 기존 P2P 작업 로직을 재사용한다. 인가는 중앙
-서버가 user_id 일치로 보장하므로 워커는 토큰 검증을 하지 않는다.
+P2PServer.dispatch_async(op, payload, requester_user_id, via_relay=True)로 기존 P2P
+작업 로직을 재사용한다. 인가는 중앙 서버가 인증해 주입한 요청자 신원(requester_user_id)
+으로 이뤄진다. 릴레이 payload에는 토큰이 없고 워커는 토큰 검증을 하지 않는다.
 """
 from __future__ import annotations
 
@@ -87,6 +88,10 @@ class RelayWorker:
         # 204: 대기열 비어있음(타임아웃) → 즉시 재폴링
         if resp.status_code == 204:
             return
+        if self._auth_client.check_revoked(resp):
+            # 기기가 폐기됨 → 재등록 필요. 폴링을 계속해도 의미가 없다.
+            self._running = False
+            return
         if resp.status_code >= 400:
             logger.warning("Relay poll 실패: HTTP %d", resp.status_code)
             await asyncio.sleep(_RETRY_DELAY)
@@ -96,12 +101,17 @@ class RelayWorker:
         request_id = data.get("request_id")
         op = data.get("op", "")
         payload = data.get("payload", {})
+        # 서버가 인증해 채운 요청자 신원(본문 requester_*는 신뢰하지 않는다)
+        requester_user_id = data.get("requester_user_id")
         if not request_id:
             return
 
         logger.info("Relay 요청 수신: id=%s op=%s", request_id, op)
-        # 기존 P2P 작업 로직 재사용 (인가는 서버가 보장)
-        status, result = self._p2p_server.dispatch(op, payload)
+        # 복제본 op는 서버가 주입한 requester_user_id를 ParityStore 요청자(소유자)로,
+        # 파일 op는 로컬 사용자와의 일치 확인에 쓴다(교차 사용자 릴레이).
+        status, result = await self._p2p_server.dispatch_async(
+            op, payload, requester_user_id, via_relay=True
+        )
         logger.info("Relay dispatch 완료: id=%s status=%d", request_id, status)
 
         # 결과 업로드

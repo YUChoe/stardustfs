@@ -79,15 +79,13 @@ def main() -> None:
     if args.command == "gui":
         from stardustlib.gui.app import run_gui
 
-        run_gui(getattr(args, "config", None))
-        return
+        sys.exit(run_gui(getattr(args, "config", None)))
 
     # 인자 없이 실행(예: exe 더블클릭) → GUI를 연다(설정은 GUI에서 선택).
     if args.command is None and not args.config:
         from stardustlib.gui.app import run_gui
 
-        run_gui(None)
-        return
+        sys.exit(run_gui(None))
 
     # daemon (서브커맨드 없음 또는 'daemon [action]')
     if not args.config:
@@ -111,13 +109,6 @@ def _run_daemon(config_path: str) -> None:
         logging.error("설정 로드 실패: %s", e)
         sys.exit(1)
 
-    # 중복 실행 방지 (제어 파일 기준)
-    metadata_db = config.get("metadata_db")  # type: ignore[attr-defined]
-    if metadata_db and daemon.read_status(metadata_db).get("running"):
-        pid = daemon.read_status(metadata_db).get("pid")
-        logging.error("daemon이 이미 실행 중입니다 (pid=%s)", pid)
-        sys.exit(1)
-
     version = config.get("version")  # type: ignore[attr-defined]
 
     if version != 2:
@@ -127,7 +118,22 @@ def _run_daemon(config_path: str) -> None:
         )
         sys.exit(1)
 
-    asyncio.run(startup_v2(config, config_path))
+    # 중복 실행 방지 — 제어 파일을 기동 즉시 잡는다. startup(서버 등록 재시도 등)이
+    # 길어지는 동안에도 heartbeat가 유지되므로, 감시자(GUI)가 'daemon 없음'으로 보고
+    # 새 인스턴스를 띄우는 일이 없다.
+    metadata_db = config.get("metadata_db")  # type: ignore[attr-defined]
+    if metadata_db and not daemon.claim(metadata_db):
+        pid = daemon.read_status(metadata_db).get("pid")
+        logging.error("daemon이 이미 실행 중입니다 (pid=%s)", pid)
+        sys.exit(1)
+
+    try:
+        asyncio.run(startup_v2(config, config_path))
+    except BaseException:
+        # startup 실패 시 제어 파일을 반납한다 — 남겨 두면 다음 기동이 막힌다.
+        if metadata_db:
+            daemon.release_claim(metadata_db)
+        raise
 
 
 def _daemon_status(config_path: str) -> int:
@@ -170,52 +176,52 @@ def _daemon_stop(config_path: str) -> int:
     return 1
 
 
-# 무료 사용자는 제공 용량의 50%를 타 사용자 보관에 제공한다(서버 RECIPROCITY와 일치).
-_RECIPROCITY_FRACTION = 0.5
-
-
 def _build_parity_store(
-    config: dict,
-    fraction: float = _RECIPROCITY_FRACTION,
-    provided_bytes: int | None = None,
+    config: dict, storage_pool, metadata_store, quota_bytes: int | None = None
 ):
     """호스트 역할 패리티 스토어를 생성한다(replication.enabled 일 때만, 기본 활성).
 
-    보관 디렉토리는 {metadata_db}.parity. 최대 용량은 provided_bytes * fraction
-    (정책 호혜 비율). provided_bytes를 인자로 주면 그 값을, 없으면 config의
-    replication.provided_bytes를, 그것도 없으면 레거시 p2p.parity_max_bytes를,
-    모두 없으면 0(호스팅 안 함)을 사용한다. replication.enabled=false면 None.
+    보관 청크는 내 청크와 같은 스토리지 소스에 놓이고 인덱스는 메타데이터 DB의
+    hosted_chunks다(별도 `.parity/` 디렉토리는 폐기 — 용량 집계를 하나로 모은다).
+    최대 용량은 서버가 정한 호스팅 상한(quota_bytes)이며, None(정책 미수신)이면 0으로
+    두어 타 사용자 청크를 받지 않는다. replication.enabled=false면 None.
+
+    구 버전이 남긴 `{metadata_db}.parity/` 청크는 생성 시 한 번 소스로 이관한다.
     """
     repl = config.get("replication", {})
-    p2p_config = config.get("p2p", {})
     if not repl.get("enabled", True):  # 기본 활성
         return None
     from stardustlib.parity_store import ParityStore
 
-    base_dir = config["metadata_db"] + ".parity"
-    if provided_bytes is None and "provided_bytes" in repl:
-        provided_bytes = int(repl["provided_bytes"])
-    if provided_bytes is not None:
-        max_bytes = int(provided_bytes * fraction)
-    elif "parity_max_bytes" in p2p_config:
-        max_bytes = p2p_config["parity_max_bytes"]
-    else:
-        max_bytes = 0
-    return ParityStore(base_dir, max_bytes)
+    logger = logging.getLogger(__name__)
+    store = ParityStore(storage_pool, metadata_store, quota_bytes or 0)
+    legacy_dir = config["metadata_db"] + ".parity"
+    if os.path.isdir(legacy_dir):
+        # 이관은 쿼터와 무관하게 이미 맡은 청크를 지키는 일이므로 상한을 잠시 푼다.
+        store.set_max_bytes(None)
+        try:
+            store.migrate_legacy_dir(legacy_dir)
+        except Exception as e:  # noqa: BLE001 — 이관 실패가 기동을 막지 않는다
+            logger.warning("레거시 보관 청크 이관 실패(다음 기동 재시도): %s", e)
+        store.set_max_bytes(quota_bytes or 0)
+    return store
 
 
 async def startup_v2(config: dict, config_path: str) -> None:
     """v2 설정 기반 MVP2 초기화 흐름.
 
-    순서: (1) 설정 로드 → (2) 인증 → (3) key_file 복원 (필요 시)
-    → (4) 로컬 스토리지 초기화 → (5) 디바이스 등록
+    순서: (1) 설정 로드 → (2) 인증(기기 토큰, v1 저장소는 자동 이행) → (3) key_file 확인
+    → (4) 로컬 스토리지 초기화 → (5) 디바이스 확인(등록은 enroll 로 이미 끝남)
     → (6) 메타데이터 동기화 → (7) P2P 서버 시작 → (8) 상주 루프(daemon.serve)
 
+    키는 등록 시 한 번만 결정한다. 기동 때 키를 생성·백업·자동 복원하지 않으며, key_file이
+    없으면 "키 복원 필요" 상태를 기록한다.
     인증 실패 시 오프라인 모드 (key_file이 로컬에 있어야 동작 가능).
     메타데이터 동기화 실패 시 로컬 DB만 사용.
     server 섹션 없으면 오프라인 전용 모드.
     설정/스토리지 초기화 실패 시 종료.
     """
+    from stardustlib import client_state
     from stardustlib.config_loader import ConfigLoader
     from stardustlib.exceptions import AuthenticationError, KeyMismatchError
 
@@ -239,7 +245,7 @@ async def startup_v2(config: dict, config_path: str) -> None:
         # 오프라인 전용 모드: key_file이 로컬에 있어야 함
         logger.info("server.url 미설정, 오프라인 전용 모드로 시작")
         try:
-            jbod_manager, metadata_store, encryption_engine, db_key = (
+            storage_pool, metadata_store, encryption_engine, db_key = (
                 _build_core(config)
             )
         except SystemExit:
@@ -249,24 +255,32 @@ async def startup_v2(config: dict, config_path: str) -> None:
             sys.exit(1)
 
         async def _cleanup() -> None:
+            storage_pool.close_local_sources()
             metadata_store.close()
 
         from stardustlib import daemon
         await daemon.serve(config["metadata_db"], _cleanup)
         return
 
-    # (2) 인증 — 저장된 토큰 사용(비밀번호 미사용). 토큰 없거나 무효면 오프라인 모드.
+    # (2) 인증 — 저장된 기기 토큰 사용(계정 비밀번호 없음). v1 저장소는 한 번 자동 이행한다.
+    # 토큰 없거나 무효(재등록 필요)면 오프라인 모드.
     from stardustlib.auth_client import AuthClient
     from stardustlib.credential_store import CredentialStore
+    from stardustlib.enrollment import migrate_if_needed
 
     credential_store = CredentialStore(config["metadata_db"])  # type: ignore[index]
     auth_client = AuthClient(server_url, credential_store=credential_store)
     offline_mode = False
 
-    if not auth_client.load_from_store():
+    loaded = auth_client.load_from_store()
+    if not loaded and auth_client.has_legacy_credentials:
+        loaded = await migrate_if_needed(
+            auth_client, config, config.get("key_file")  # type: ignore[attr-defined]
+        )
+    if not loaded:
         logger.warning(
-            "저장된 자격증명이 없습니다. 'stardustfs login' 후 daemon을 "
-            "실행하세요. 오프라인 모드로 시작합니다."
+            "기기 등록이 필요합니다. 'stardustfs enroll --code XXXX-XXXX' 로 "
+            "등록한 뒤 daemon을 실행하세요. 오프라인 모드로 시작합니다."
         )
         offline_mode = True
     else:
@@ -281,19 +295,24 @@ async def startup_v2(config: dict, config_path: str) -> None:
             logger.warning("토큰 확인 중 예외(%s), 오프라인 모드로 전환.", e)
             offline_mode = True
 
-    # (3) key_file 복원 (필요 시)
+    # (3) key_file 확인 — 기동 때 키를 생성·복원·백업하지 않는다(등록 시 한 번만 결정).
+    # 없으면 "키 복원 필요" 상태를 기록한다(아래 _build_core 가 오류로 종료).
     key_file_path = config.get("key_file")  # type: ignore[attr-defined]
-    if not offline_mode and key_file_path:
-        from pathlib import Path
-        if not Path(key_file_path).exists():
-            await _restore_key_from_server(auth_client, key_file_path, logger)
-
-    # (3-b) 최초 디바이스: key_file 생성 직후 서버에 백업 업로드
-    # (로컬 스토리지 초기화 후 수행 — 아래에서 처리)
+    if key_file_path and not os.path.exists(key_file_path):
+        client_state.set_state(
+            config["metadata_db"], client_state.KEY, "missing",  # type: ignore[index]
+            "key_file not found",
+        )
+        logger.error(
+            "키 파일이 없습니다(%s) — 키 복원 필요: 'stardustfs key restore' "
+            "를 실행하세요. 온라인 동기화를 하지 않습니다.", key_file_path,
+        )
+    else:
+        client_state.set_state(config["metadata_db"], client_state.KEY, None)  # type: ignore[index]
 
     # (4) 로컬 스토리지 초기화
     try:
-        jbod_manager, metadata_store, encryption_engine, db_key = (
+        storage_pool, metadata_store, encryption_engine, db_key = (
             _build_core(config)
         )
     except SystemExit:
@@ -303,7 +322,7 @@ async def startup_v2(config: dict, config_path: str) -> None:
         sys.exit(1)
 
     if offline_mode:
-        # 오프라인 모드: (4)-(6) 건너뛰기, WebDAV 시작 + 백그라운드 복구
+        # 오프라인 모드: (4)-(6) 건너뛰기, 상주 루프 + 백그라운드 온라인 복구
         from stardustlib.conflict_resolver import ConflictResolver
         from stardustlib.device_manager import DeviceManager
         from stardustlib.online_recovery import OnlineRecoveryManager
@@ -323,18 +342,22 @@ async def startup_v2(config: dict, config_path: str) -> None:
             auth_client, server_url, metadata_store,
             conflict_resolver, interval_seconds,
             encryption_key=db_key,
-            jbod_manager=jbod_manager,
+            storage_pool=storage_pool,
         )
 
         # P2P 서버 인스턴스 (복구 시 시작됨)
         from stardustlib.p2p_server import P2PServer
 
         p2p_server = None
-        p2p_enabled = p2p_config.get("enabled", False)
+        # 오프라인 모드에서는 서버 정책을 받을 수 없으므로 로컬 설정만 따른다
+        # (기본 활성). 온라인 복구 후 재시작 시 정책이 적용된다.
+        p2p_enabled = p2p_config.get("enabled", True)
         if p2p_enabled:
             p2p_server = P2PServer(
-                jbod_manager, auth_client, p2p_port, server_url,
-                parity_store=_build_parity_store(config),
+                storage_pool, auth_client, p2p_port, server_url,
+                parity_store=_build_parity_store(
+                    config, storage_pool, metadata_store
+                ),
             )
 
         recovery_mgr = OnlineRecoveryManager(
@@ -350,17 +373,14 @@ async def startup_v2(config: dict, config_path: str) -> None:
             if p2p_server is not None:
                 await p2p_server.stop()
             await auth_client.close()
+            storage_pool.close_local_sources()
             metadata_store.close()
 
         from stardustlib import daemon
         await daemon.serve(config["metadata_db"], _cleanup)
         return
 
-    # (4-a) 최초 디바이스: key 백업 업로드 (서버에 백업이 없으면)
-    if key_file_path:
-        await _backup_key_to_server(auth_client, key_file_path, logger)
-
-    # (5) 디바이스 등록
+    # (5) 디바이스 확인 — 등록은 enroll 로 끝났다. device_id 는 자격증명에서 읽는다.
     from stardustlib.device_manager import DeviceManager
     from stardustlib.exceptions import DeviceRegistrationError
 
@@ -373,48 +393,67 @@ async def startup_v2(config: dict, config_path: str) -> None:
     try:
         await device_mgr.register()
     except DeviceRegistrationError as e:
-        logger.warning("디바이스 등록 실패, 오프라인 모드로 전환: %s", e)
+        logger.warning("디바이스 확인 실패, 오프라인 모드로 전환: %s", e)
 
         async def _cleanup() -> None:
             await auth_client.close()
+            storage_pool.close_local_sources()
             metadata_store.close()
 
         from stardustlib import daemon
         await daemon.serve(config["metadata_db"], _cleanup)
         return
 
-    # 등록된 device_id를 JBOD에 주입 (파일 변경 추적용)
-    jbod_manager.device_id = device_mgr.device_id
+    # 등록된 device_id를 스토리지 풀에 주입 (파일 변경 추적용)
+    storage_pool.device_id = device_mgr.device_id
 
-    # (5-a) 리플리케이션 정책 다운로드(시작 1회) + 제공 용량 신고
-    # 기본 활성(replication.enabled 미지정 시 true), 호혜 비율 0.5.
+    # (5-a) 리플리케이션 정책 다운로드(시작 1회). 호스팅 상한은 서버가 정한다
+    # (프로비저닝) — 제공 용량의 비율을 예약하던 방식은 폐기됐다.
+    from stardustlib.replication_manager import DEFAULT_TARGET_COPIES
+
     repl_config = config.get("replication", {})  # type: ignore[attr-defined]
     repl_enabled = repl_config.get("enabled", True)
-    # 미설정 시 로컬 총 용량을 제공(호혜 0.5 → 타인 최대 50% 사용). 0이면 호스팅 안 함.
-    if "provided_bytes" in repl_config:
-        repl_provided = int(repl_config["provided_bytes"])
-    else:
-        repl_provided = int(jbod_manager.get_total_space())
-    repl_fraction = float(repl_config.get("reciprocity_fraction", _RECIPROCITY_FRACTION))
-    repl_min = int(repl_config.get("min_replicas", 1))
-    if repl_enabled:
-        from stardustlib.replication_hosting import fetch_policy, report_hosting
+    repl_target = int(
+        repl_config.get("target_copies", DEFAULT_TARGET_COPIES)
+    )
+    # 서버가 알려준 호스팅 상한(bytes). None이면 아직 받지 못한 상태 → 호스팅 안 함.
+    repl_quota: int | None = None
+    # 서버 프로비저닝 스위치(기본 허용). 구버전 서버/도달 불가 시 로컬 설정만 적용.
+    policy_p2p_allowed = True
+    policy_hosting_allowed = True
 
-        policy = await fetch_policy(auth_client, server_url)
-        if policy:
-            repl_fraction = policy["reciprocity_fraction"]
-            repl_min = policy["min_replicas"]
-            logger.info("리플리케이션 정책 수신: 호혜 %.0f%%, 목표 복제본 %d",
-                        repl_fraction * 100, repl_min)
-        if device_mgr.device_id and repl_provided > 0:
-            ok = await report_hosting(
-                auth_client, server_url, device_mgr.device_id, repl_provided
-            )
-            if ok:
-                logger.info("호스팅 용량 신고: %d bytes (호혜 %.0f%%)",
-                            repl_provided, repl_fraction * 100)
-        elif not device_mgr.device_id:
-            logger.warning("device 미등록 — 호스팅 신고를 건너뜁니다")
+    from stardustlib.replication_hosting import fetch_policy
+
+    # 정책은 P2P 게이팅에도 쓰이므로 replication.enabled와 무관하게 조회한다.
+    policy = await fetch_policy(
+        auth_client, server_url, device_id=device_mgr.device_id
+    )
+    if policy:
+        policy_p2p_allowed = policy["p2p_enabled"]
+        policy_hosting_allowed = policy["hosting_enabled"]
+        if repl_enabled:
+            repl_target = policy["target_copies"]
+            repl_quota = policy["hosting_quota_bytes"]
+        logger.info(
+            "서버 정책 수신: 목표 카피 %d, 호스팅 상한 %s, p2p=%s, 호스팅=%s",
+            policy["target_copies"],
+            "미지정" if repl_quota is None else f"{repl_quota} bytes",
+            policy_p2p_allowed, policy_hosting_allowed,
+        )
+    elif repl_enabled:
+        logger.warning(
+            "정책 조회 실패 — 호스팅 상한을 받지 못해 타 사용자 청크를 "
+            "보관하지 않습니다(내 백업은 그대로 동작)"
+        )
+
+    # 로컬 소스 인벤토리를 서버에 신고(리모트 디바이스 GUI의 스토리지 목록용).
+    # 실패해도 시작을 막지 않는다.
+    if device_mgr.device_id:
+        from stardustlib.device_manager import build_local_source_inventory
+
+        inventory = build_local_source_inventory(storage_pool)
+        if await device_mgr.report_sources(inventory):
+            logger.info("로컬 소스 인벤토리 신고: %d개 소스", len(inventory))
 
     # 내 계정에 등록된 디바이스 목록 조회 (remote 소스 설정 참고용)
     my_devices = await device_mgr.list_devices()
@@ -429,7 +468,7 @@ async def startup_v2(config: dict, config_path: str) -> None:
 
     # (5-b) remote 소스 마운트 (인증 완료 후) — 같은 유저의 다른 디바이스 스토리지 접근
     _mount_remote_sources(
-        config, jbod_manager, auth_client, server_url,
+        config, storage_pool, auth_client, server_url,
         my_devices=my_devices, self_device_id=device_mgr.device_id,
     )
 
@@ -445,7 +484,7 @@ async def startup_v2(config: dict, config_path: str) -> None:
         auth_client, server_url, metadata_store,
         conflict_resolver, interval_seconds,
         encryption_key=db_key,
-        jbod_manager=jbod_manager,
+        storage_pool=storage_pool,
     )
 
     try:
@@ -455,37 +494,9 @@ async def startup_v2(config: dict, config_path: str) -> None:
         if not reconciled:
             await sync_client.initial_sync()
     except KeyMismatchError as e:
-        logger.warning("key 불일치 감지: %s", e)
-        logger.info("서버에서 올바른 key를 복원합니다...")
-        # key 복원 시도
-        try:
-            await _restore_key_from_server(auth_client, key_file_path, logger)
-            # key_file 교체 후 로컬 스토리지 재초기화
-            logger.info("key 복원 완료, 로컬 스토리지 재초기화...")
-            metadata_store.close()
-            jbod_manager, metadata_store, encryption_engine, db_key = (
-                _build_core(config)
-            )
-            # device_id, remote 소스 재주입 (jbod_manager가 교체되었으므로)
-            jbod_manager.device_id = device_mgr.device_id
-            _mount_remote_sources(
-                config, jbod_manager, auth_client, server_url,
-                my_devices=my_devices, self_device_id=device_mgr.device_id,
-            )
-            # SyncClient 재생성
-            conflict_resolver = ConflictResolver(metadata_store, device_name)
-            sync_client = SyncClient(
-                auth_client, server_url, metadata_store,
-                conflict_resolver, interval_seconds,
-                encryption_key=db_key,
-                jbod_manager=jbod_manager,
-            )
-            await sync_client.initial_sync()
-            logger.info("key 복원 후 메타데이터 동기화 성공")
-        except Exception as restore_err:
-            logger.error(
-                "key 복원 실패, 로컬 DB만 사용: %s", restore_err
-            )
+        # 로컬 키를 덮어쓰지 않는다. 동기화는 중단되고(SyncClient가 상태 파일에 기록)
+        # 사용자가 'stardustfs key restore --replace' 로 명시적으로 복구해야 한다.
+        logger.error("key 불일치 감지, 동기화를 중단합니다(로컬 키 보존): %s", e)
     except Exception as e:
         logger.warning(
             "메타데이터 동기화 실패, 로컬 DB만 사용: %s", e
@@ -497,16 +508,25 @@ async def startup_v2(config: dict, config_path: str) -> None:
     p2p_server = None
     relay_worker = None
     parity_store = None
-    p2p_enabled = p2p_config.get("enabled", False)
+    # P2P는 기본 활성. 서버 정책이 금지하면(엔터프라이즈 격리 등) 끈다.
+    p2p_enabled = p2p_config.get("enabled", True) and policy_p2p_allowed
+    if p2p_config.get("enabled", True) and not policy_p2p_allowed:
+        logger.info("서버 정책으로 P2P 비활성 — 피어 서빙을 시작하지 않습니다")
 
     if p2p_enabled:
-        parity_store = _build_parity_store(config, repl_fraction, repl_provided)
+        # 타 사용자 청크 보관(호스팅)은 정책으로 별도 제어된다. 금지 시 패리티
+        # 보관소를 만들지 않아 replica_* op가 503으로 규격 거부된다.
+        if policy_hosting_allowed:
+            parity_store = _build_parity_store(
+                config, storage_pool, metadata_store, repl_quota
+            )
+        else:
+            logger.info("서버 정책으로 호스팅 비활성 — 타 사용자 청크를 보관하지 않습니다")
         p2p_server = P2PServer(
-            jbod_manager, auth_client, p2p_port, server_url,
+            storage_pool, auth_client, p2p_port, server_url,
             parity_store=parity_store,
         )
         await p2p_server.start()
-        await device_mgr.setup_upnp()
 
         # 릴레이 워커 시작 (직접 연결 불가 환경의 fallback 수신).
         # device_id가 확보된 경우에만 시작한다.
@@ -519,28 +539,111 @@ async def startup_v2(config: dict, config_path: str) -> None:
             )
             await relay_worker.start()
 
+    # (6-a) 홀펀칭 직접 전송 서비스 — 공유 IO 루프에서 랑데부 등록 + 펀치 + rudp.
+    # 직접 UDP(홀펀칭)를 릴레이보다 우선하는 전송 경로. 시작 실패는 비치명(릴레이 fallback).
+    holepunch_service = None
+    if p2p_enabled and device_mgr.device_id:
+        try:
+            from urllib.parse import urlparse
+
+            from stardustlib.holepunch_service import HolePunchService
+            from stardustlib.remote_source import _EventLoopThread
+
+            rv_host = urlparse(server_url).hostname
+            rv_port = int(p2p_config.get("rendezvous_port", 9091))
+            if rv_host:
+                holepunch_service = HolePunchService(
+                    rv_host, rv_port, auth_client.get_valid_token,
+                    device_mgr.device_id, p2p_server.dispatch_async,
+                )
+                _EventLoopThread.get_instance().run_coroutine(
+                    holepunch_service.start()
+                )
+                logger.info(
+                    "홀펀칭 서비스 시작 (랑데부 %s:%d, reflexive=%s)",
+                    rv_host, rv_port, holepunch_service.reflexive,
+                )
+                # 마운트된 원격 소스가 직접 TCP 실패 시 홀펀칭 UDP를 쓰도록 주입.
+                for _src in storage_pool.sources:
+                    if getattr(_src, "is_remote", False) and hasattr(
+                        _src, "set_udp_transport"
+                    ):
+                        _src.set_udp_transport(
+                            lambda did, op, pl:
+                            holepunch_service.send_op(did, op, pl)
+                        )
+        except Exception as e:  # noqa: BLE001 — 비치명, 릴레이로 fallback
+            logger.warning("홀펀칭 서비스 시작 실패(릴레이 fallback): %s", e)
+            holepunch_service = None
+
     await device_mgr.start_heartbeat()
+    # 소스 인벤토리 주기 재신고(리모트 GUI 용량/사용량 최신화). 시작 1회 신고 외에
+    # 용량 변동을 반영한다. device_id 없으면 no-op.
+    if device_mgr.device_id:
+        from stardustlib.device_manager import build_local_source_inventory
+
+        await device_mgr.start_source_report(
+            lambda: build_local_source_inventory(storage_pool),
+            interval=config.get("p2p", {}).get(
+                "source_report_interval_seconds", 60
+            ),
+        )
     await sync_client.start_periodic_sync()
 
     # (6-b) 리플리케이션 스케줄러 (자동 백업/heal/정책 갱신) — 기본 활성
     repl_scheduler = None
+    repl_progress = None
     if repl_enabled:
         from stardustlib.replication_hosting import fetch_policy
         from stardustlib.replication_manager import ReplicationManager
+        from stardustlib.replication_progress import ProgressTracker
         from stardustlib.replication_scheduler import ReplicationScheduler
 
+        # 진행 상태는 제어 채널(/ctl/progress)로 GUI에 노출된다.
+        repl_progress = ProgressTracker()
         repl_mgr = ReplicationManager(
-            auth_client, server_url, metadata_store, jbod_manager,
-            min_replicas=repl_min,
+            auth_client, server_url, metadata_store, storage_pool,
+            target_copies=repl_target, progress=repl_progress,
         )
 
-        def _apply_policy(policy: dict) -> None:
-            """주기적으로 내려받은 정책을 매니저/패리티에 반영한다."""
-            repl_mgr.set_min_replicas(policy["min_replicas"])
-            if parity_store is not None and repl_provided > 0:
-                parity_store.set_max_bytes(
-                    int(repl_provided * policy["reciprocity_fraction"])
-                )
+        # 서버가 알려준 호스팅 상한을 기억한다. 정책 조회가 실패하면 직전 값을
+        # 유지해, 일시적 네트워크 문제로 보관을 멈추지 않는다.
+        hosting_quota = {"bytes": repl_quota}
+
+        async def _report_hosting_usage() -> None:
+            """이 기기의 실제 호스팅 사용량을 서버에 보고한다(회계 정렬).
+
+            제공 용량 신고는 폐기됐다 — 상한은 서버가 정하고 클라이언트는 사용량만
+            보고한다. 실패는 비치명(다음 정책 주기에 재시도).
+            """
+            if parity_store is None or not device_mgr.device_id:
+                return
+            from stardustlib.replication_hosting import report_usage
+
+            await report_usage(
+                auth_client, server_url, device_mgr.device_id,
+                parity_store.used_bytes(), storage_pool.get_total_space(),
+            )
+
+        async def _apply_policy(policy: dict) -> None:
+            """주기적으로 내려받은 정책을 매니저/패리티에 반영한다.
+
+            호스팅 상한은 서버가 정한다(프로비저닝). 금지로 바뀌거나 상한이 0이면
+            신규 청크 수용을 멈춘다(이미 보관 중인 청크는 소유자가 회수할 수 있도록
+            유지). 상한 필드가 없으면(구버전 서버) 직전 값을 그대로 쓴다.
+            """
+            repl_mgr.set_target_copies(policy["target_copies"])
+            if not policy.get("hosting_enabled", True):
+                if parity_store is not None:
+                    parity_store.set_max_bytes(0)
+                await _report_hosting_usage()
+                return
+            quota = policy.get("hosting_quota_bytes")
+            if quota is not None:
+                hosting_quota["bytes"] = int(quota)
+            if parity_store is not None:
+                parity_store.set_max_bytes(hosting_quota["bytes"] or 0)
+            await _report_hosting_usage()
 
         repl_scheduler = ReplicationScheduler(
             repl_mgr, metadata_store, device_mgr.device_id,
@@ -549,16 +652,81 @@ async def startup_v2(config: dict, config_path: str) -> None:
             heal_grace_seconds=repl_config.get("heal_grace_seconds", 86400),
             max_files_per_cycle=repl_config.get("max_files_per_cycle", 20),
             backup_concurrency=repl_config.get("backup_concurrency", 4),
-            policy_fetcher=lambda: fetch_policy(auth_client, server_url),
+            # device_id를 넘겨 이 기기의 호스팅 상한을 함께 받는다.
+            policy_fetcher=lambda: fetch_policy(
+                auth_client, server_url, device_id=device_mgr.device_id
+            ),
             on_policy=_apply_policy,
             policy_interval=repl_config.get("policy_interval_seconds", 3600),
         )
         await repl_scheduler.start()
+        # 다른 device가 보낸 백업 위임(/p2p/backup_announce)을 스케줄러에 연결한다.
+        # p2p 핸들러는 홀펀칭 IO 루프에서 실행될 수 있고 스케줄러의 announce는
+        # asyncio.Event를 쓰므로, 데몬 루프로 넘겨 호출한다.
+        if p2p_server is not None:
+            _daemon_loop = asyncio.get_running_loop()
+
+            def _announce_from_peer(vpath: str) -> None:
+                _daemon_loop.call_soon_threadsafe(
+                    repl_scheduler.announce, vpath
+                )
+
+            p2p_server.set_backup_announcer(_announce_from_peer)
+        # 축출 파일 읽기 시 복제 홀더에서 복구해 로컬 재구체화하는 콜백 주입.
+        storage_pool._recover_fn = repl_mgr.recover
+        # 홀더 전송을 직접 TCP→직접 UDP(홀펀칭)→릴레이 순으로. 같은 IO 루프에서 await.
+        if holepunch_service is not None:
+            repl_mgr.set_udp_transport(
+                lambda did, op, pl: holepunch_service.send_op(did, op, pl)
+            )
+
+    # (6-c) 콜드 축출: 로컬 공간 부족 시 복제본이 충분한 파일의 로컬 원본 비움.
+    # 기본 비활성(eviction.enabled). 안전: 삭제 직전 온라인 복제본 수를 실측.
+    evict_task = None
+    evict_config = config.get("eviction", {})  # type: ignore[attr-defined]
+    if repl_enabled and evict_config.get("enabled", False):
+        evict_task = asyncio.create_task(
+            _eviction_loop(storage_pool, repl_mgr, evict_config)
+        )
+
+    # (6-d) 로컬 전송 위임 채널 — GUI/CLI가 put/get을 데몬에 위임(홀펀칭 활용).
+    control_server = None
+    try:
+        from stardustlib.daemon_control import DaemonControlServer
+
+        control_server = DaemonControlServer(
+            storage_pool, sync_client, config["metadata_db"],
+            repl_scheduler=repl_scheduler,
+            repl_progress=repl_progress,
+        )
+        await control_server.start()
+    except Exception as e:  # noqa: BLE001 — 비치명(위임 없으면 GUI가 직접 수행)
+        logger.warning("데몬 제어 채널 시작 실패: %s", e)
+        control_server = None
 
     # (7) 상주 루프 (정지 신호까지 — Ctrl+C 또는 'daemon stop')
     async def _cleanup() -> None:
+        if control_server is not None:
+            try:
+                await control_server.stop()
+            except Exception as e:  # noqa: BLE001
+                logger.debug("제어 채널 종료 중 예외: %s", e)
+        if evict_task is not None:
+            evict_task.cancel()
+            try:
+                await evict_task
+            except asyncio.CancelledError:
+                pass
         if repl_scheduler is not None:
             await repl_scheduler.stop()
+        if holepunch_service is not None:
+            from stardustlib.remote_source import _EventLoopThread
+            try:
+                _EventLoopThread.get_instance().run_coroutine(
+                    holepunch_service.stop()
+                )
+            except Exception as e:  # noqa: BLE001 — 종료 경로
+                logger.debug("홀펀칭 서비스 종료 중 예외: %s", e)
         await sync_client.stop()
         await device_mgr.stop()
         if relay_worker is not None:
@@ -566,17 +734,33 @@ async def startup_v2(config: dict, config_path: str) -> None:
         if p2p_server is not None:
             await p2p_server.stop()
         await auth_client.close()
+        storage_pool.close_local_sources()
         metadata_store.close()
 
+    async def _on_reload() -> None:
+        """config의 로컬 소스를 다시 읽어 storage_pool에 remount하고 즉시 재신고한다(무중단)."""
+        from stardustlib.config_loader import ConfigLoader
+
+        fresh = ConfigLoader(config_path).load()
+        new_sources = _build_local_sources(fresh)
+        storage_pool.replace_local_sources(new_sources)
+        logger.info("로컬 소스 remount: %d개", len(new_sources))
+        if device_mgr.device_id:
+            from stardustlib.device_manager import build_local_source_inventory
+
+            await device_mgr.report_sources(
+                build_local_source_inventory(storage_pool)
+            )
+
     from stardustlib import daemon
-    await daemon.serve(config["metadata_db"], _cleanup)
+    await daemon.serve(config["metadata_db"], _cleanup, on_reload=_on_reload)
 
 
 def _mount_remote_sources(
-    config: dict, jbod_manager, auth_client, server_url: str,
+    config: dict, storage_pool, auth_client, server_url: str,
     my_devices: list | None = None, self_device_id: str | None = None,
 ) -> None:
-    """remote 소스를 RemoteSource로 생성해 JBOD에 마운트한다.
+    """remote 소스를 RemoteSource로 생성해 스토리지 풀에 마운트한다.
 
     두 종류를 마운트한다:
     1. 설정에 명시된 remote 타입 소스 (cfg["device_id"] 지정)
@@ -597,9 +781,9 @@ def _mount_remote_sources(
         try:
             source = RemoteSource(source_id, device_id, auth_client, server_url)
             source.initialize()
-            jbod_manager.add_source(source)
+            storage_pool.add_source(source)
             # device_id로도 등록 → read_file의 크로스 디바이스 라우팅에 사용
-            jbod_manager.register_remote_device(device_id, source)
+            storage_pool.register_remote_device(device_id, source)
             mounted_device_ids.add(device_id)
             status = "활성" if source.is_active else "비활성(오프라인)"
             logger.info(
@@ -630,14 +814,87 @@ def _mount_remote_sources(
             _mount(f"remote-{dev_id}", dev_id)
 
 
-def _build_core(config: dict) -> tuple:
-    """로컬 스토리지 핵심 컴포넌트를 조립해 반환한다 (WebDAV 비의존).
+def _eviction_safe(repl_mgr, virtual_path: str) -> bool:
+    """이 파일의 로컬 청크를 비워도 되는지 판정한다(축출 안전 게이트).
 
-    기존 initializer.py의 Phase 3-6 로직을 재사용한다. WebDAV 앱 생성은 포함하지
-    않으므로 daemon(WebDAV)과 CLI가 공통으로 호출할 수 있다.
+    판정 기준은 총 카피 수가 아니라 **서로 다른 기기의 카피 수**다 — 카피가 모두 이
+    기기에 있으면 비우는 순간 0이 되므로 축출 대상이 아니다(Property 4). 건강성 조회가
+    실패하면 안전을 확인하지 못한 것이므로 보존한다.
+    """
+    try:
+        health = repl_mgr.replication_health(virtual_path)
+    except Exception:  # noqa: BLE001 — 안전 미확인 시 보존
+        return False
+    return getattr(health, "min_devices", 0) >= repl_mgr.target_copies
+
+
+async def _eviction_loop(storage_pool, repl_mgr, cfg: dict) -> None:
+    """로컬 여유가 low_watermark 미만이면 콜드(replicated) 파일을 축출해 회수한다.
+
+    high_watermark까지 회복하도록 필요분만 축출한다. 안전 판정은 총 카피 수가 아니라
+    **서로 다른 기기의 카피 수**로 한다 — 카피가 모두 이 기기에 있으면 비우는 순간 0이
+    되므로 축출 대상이 아니다(Property 4). 다른 기기에 목표 수만큼 있어야 지운다.
+    """
+    logger = logging.getLogger(__name__)
+    interval = cfg.get("interval_seconds", 300)
+    low = int(cfg.get("low_watermark_bytes", 200 * 1024 * 1024))
+    high = int(cfg.get("high_watermark_bytes", 500 * 1024 * 1024))
+    def _is_safe(virtual_path: str) -> bool:
+        return _eviction_safe(repl_mgr, virtual_path)
+
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            free = storage_pool.get_available_space()
+            if free >= low:
+                continue
+            need = max(0, high - free)
+            report = await asyncio.to_thread(
+                storage_pool.evict_cold, _is_safe, need
+            )
+            if report["evicted"]:
+                logger.info(
+                    "콜드 축출: %d개 파일, %d bytes 회수",
+                    len(report["evicted"]), report["freed"],
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 — 다음 주기 재시도
+            logger.warning("축출 루프 오류: %s", e)
+
+
+def _build_local_sources(config: dict, *, read_only: bool = False) -> list:
+    """config의 로컬 소스(directory/loopback)를 생성·initialize해 반환한다(remote 제외).
+
+    _build_core와 config 리로드(remount)가 공유한다. read_only=True이면 루프백 FAT
+    이미지를 읽기 전용으로 연다(GUI/CLI 조회 세션 — 쓰기는 데몬 단독).
+    """
+    from stardustlib.storage_source import DirectorySource, LoopbackSource
+
+    sources = []
+    for cfg in config.get("sources", []):
+        source_type = cfg.get("type")
+        if source_type == "directory":
+            source = DirectorySource(cfg["id"], cfg["path"])
+        elif source_type == "loopback":
+            source = LoopbackSource(
+                cfg["id"], cfg["path"], cfg["size"], read_only=read_only
+            )
+        else:
+            continue  # remote 타입은 건너뜀
+        source.initialize()
+        sources.append(source)
+    return sources
+
+
+def _build_core(config: dict, *, read_only: bool = False) -> tuple:
+    """로컬 스토리지 핵심 컴포넌트를 조립해 반환한다.
+
+    키 로드 → 소스 검증 → 메타데이터 스토어 → 스토리지 풀 순서로 조립하며 접근 계층에
+    의존하지 않는다. 그래서 daemon과 CLI/GUI 세션이 공통으로 호출한다.
 
     Returns:
-        (jbod_manager, metadata_store, encryption_engine, db_key) 튜플.
+        (storage_pool, metadata_store, encryption_engine, db_key) 튜플.
         실패 시 sys.exit(1) 호출.
     """
     from cryptography.hazmat.primitives import hashes
@@ -646,7 +903,7 @@ def _build_core(config: dict) -> tuple:
     from stardustlib.config_loader import ConfigLoader
     from stardustlib.encryption_engine import EncryptionEngine
     from stardustlib.exceptions import InvalidKeyError, KeyNotFoundError
-    from stardustlib.jbod_manager import JBODManager
+    from stardustlib.storage_pool import StoragePool
     from stardustlib.metadata_store import MetadataStore
     from stardustlib.storage_source import (
         DirectorySource,
@@ -718,141 +975,13 @@ def _build_core(config: dict) -> tuple:
     encryption_engine = EncryptionEngine(key)
 
     # 로컬 소스만 생성 (remote 제외)
-    sources: list[StorageSource] = []
-    for cfg in config.get("sources", []):  # type: ignore[attr-defined]
-        source_type = cfg["type"]
-        if source_type == "directory":
-            source = DirectorySource(cfg["id"], cfg["path"])
-        elif source_type == "loopback":
-            source = LoopbackSource(cfg["id"], cfg["path"], cfg["size"])
-        else:
-            # remote 타입은 여기서 건너뜀
-            continue
-        source.initialize()
-        sources.append(source)
+    sources = _build_local_sources(config, read_only=read_only)
 
     assert metadata_store is not None
-    jbod_manager = JBODManager(sources, metadata_store, encryption_engine)
+    storage_pool = StoragePool(sources, metadata_store, encryption_engine)
 
     logger.info("로컬 스토리지 초기화 완료")
-    return jbod_manager, metadata_store, encryption_engine, db_key
-
-
-async def _restore_key_from_server(
-    auth_client, key_file_path: str, logger
-) -> None:
-    """서버에서 암호화된 key blob을 다운로드하여 로컬에 key_file을 복원한다.
-
-    환경변수 STARDUST_KEY_PASSWORD로 복호화한다.
-    실패 시 예외를 발생시킨다 (graceful skip 하지 않음).
-    """
-    from pathlib import Path
-
-    import httpx
-
-    from stardustlib.exceptions import KeyNotFoundError
-    from stardustlib.key_backup_engine import KeyBackupEngine
-
-    # key_password: 자격증명 저장소(login 시 보관) 우선, 없으면 환경변수(마이그레이션)
-    key_password = getattr(auth_client, "key_password", None) or os.environ.get(
-        "STARDUST_KEY_PASSWORD", ""
-    )
-    if not key_password:
-        raise RuntimeError(
-            "key_file이 존재하지 않고 key 백업 암호도 없습니다. "
-            "'stardustfs login --key-password ...'로 저장하거나 "
-            "STARDUST_KEY_PASSWORD를 설정한 뒤 다시 실행하세요."
-        )
-
-    logger.info("key_file 미존재, 서버에서 key 백업 다운로드 시도...")
-
-    token = await auth_client.get_valid_token()
-    server_url = auth_client._server_url
-
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        response = await client.get(
-            f"{server_url}/sync/key",
-            headers={"Authorization": f"Bearer {token}"},
-        )
-
-    if response.status_code == 404:
-        raise KeyNotFoundError(
-            "서버에 key 백업이 존재하지 않습니다. "
-            "최초 디바이스에서 먼저 key를 백업해야 합니다."
-        )
-
-    if response.status_code >= 400:
-        raise RuntimeError(
-            f"서버에서 key 다운로드 실패: HTTP {response.status_code}"
-        )
-
-    encrypted_blob = response.content
-    engine = KeyBackupEngine()
-    master_key = engine.decrypt_from_backup(encrypted_blob, key_password)
-
-    # key_file 저장
-    key_path = Path(key_file_path)
-    key_path.parent.mkdir(parents=True, exist_ok=True)
-    key_path.write_bytes(master_key)
-    logger.info("key_file 복원 완료: %s", key_file_path)
-
-
-async def _backup_key_to_server(
-    auth_client, key_file_path: str, logger
-) -> None:
-    """최초 디바이스에서 key_file을 서버에 백업한다.
-
-    서버에 이미 key가 존재하면 덮어쓰지 않는다.
-    환경변수 STARDUST_KEY_PASSWORD로 암호화한다.
-    """
-    from pathlib import Path
-
-    import httpx
-
-    from stardustlib.key_backup_engine import KeyBackupEngine
-
-    # key_password: 자격증명 저장소 우선, 없으면 환경변수(마이그레이션)
-    key_password = getattr(auth_client, "key_password", None) or os.environ.get(
-        "STARDUST_KEY_PASSWORD", ""
-    )
-    if not key_password:
-        logger.warning(
-            "key 백업 암호 미설정, key 백업 건너뜀. 'stardustfs login "
-            "--key-password ...'로 저장하면 다른 디바이스에서 복원할 수 있습니다."
-        )
-        return
-
-    # 서버에 이미 key가 존재하는지 확인
-    token = await auth_client.get_valid_token()
-    server_url = auth_client._server_url
-
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        check_resp = await client.get(
-            f"{server_url}/sync/key",
-            headers={"Authorization": f"Bearer {token}"},
-        )
-        if check_resp.status_code == 200:
-            logger.info("서버에 key 백업이 이미 존재, 덮어쓰지 않음")
-            return
-
-    # 서버에 key가 없으면 업로드
-    master_key = Path(key_file_path).read_bytes()
-    engine = KeyBackupEngine()
-    encrypted_blob = engine.encrypt_for_backup(master_key, key_password)
-
-    token = await auth_client.get_valid_token()
-
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        response = await client.put(
-            f"{server_url}/sync/key",
-            headers={"Authorization": f"Bearer {token}"},
-            content=encrypted_blob,
-        )
-
-    if response.status_code < 400:
-        logger.info("key 백업 업로드 완료")
-    else:
-        logger.error("key 백업 업로드 실패: HTTP %d", response.status_code)
+    return storage_pool, metadata_store, encryption_engine, db_key
 
 
 if __name__ == "__main__":

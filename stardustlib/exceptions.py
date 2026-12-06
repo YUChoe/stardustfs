@@ -52,3 +52,44 @@ class KeyMismatchError(StardustError):
 
     서버에서 올바른 key를 복원해야 함을 나타낸다.
     """
+
+
+# security-hardening 추가 예외
+
+class EnrollmentRequiredError(AuthenticationError):
+    """기기 등록(재등록)이 필요한 상태.
+
+    기기 refresh 토큰이 거부(401)됐거나 서버가 403 ``device_revoked`` 를 반환했을 때
+    발생한다. 온라인 기능을 멈추고 등록 코드를 다시 입력받아야 한다.
+    """
+
+
+class EnrollmentError(StardustError):
+    """등록 코드 교환 실패(코드 무효/만료/사용됨, 속도 제한 등)."""
+
+    def __init__(self, message: str, *, code: str = "") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class ServerUpdateRequiredError(StardustError):
+    """서버가 새 인증 엔드포인트(/enroll, /auth/device-migrate)를 모른다(404).
+
+    클라이언트만 업데이트되고 서버가 아직 배포되지 않은 상태를 뜻한다.
+    """
+
+
+class KeyBackupError(StardustError):
+    """키 백업 서버 연동/복원 실패(암호 오류, 해시 불일치 등)."""
+
+
+class KeyBackupPreconditionError(KeyBackupError):
+    """키 백업 조건부 쓰기가 412로 거부됨(다른 기기가 먼저 썼음)."""
+
+
+class MetadataSyncError(SyncError):
+    """메타데이터 병합 중 DB 초기화 실패 등 키 불일치가 아닌 동기화 오류."""
+
+
+class CorruptServerBlobError(SyncError):
+    """서버 메타데이터 blob이 너무 짧거나 손상됨(키 불일치와 구별)."""
