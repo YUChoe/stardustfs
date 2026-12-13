@@ -59,7 +59,11 @@ Tkinter 기반 파일 탐색기(목록/업로드/다운로드/폴더/삭제/이�
 관리 + 백업/복구 + daemon 상태·제어 + 로그인/로그아웃). 데스크톱 세션이 필요하다.
 `--config` 미지정 시 GUI에서 설정 파일을 고르거나 새로 만든다(`파일 → 새 설정...`).
 테마는 `sv-ttk`, 트레이는 `pystray`/`Pillow`가 있으면 쓰고 없으면 폴백한다.
-인자 없이 실행(exe 더블클릭)하면 GUI가 열린다.
+인자 없이 실행(exe 더블클릭)하면 콘솔 창 없이 GUI만 열린다. 터미널(cmd/PowerShell)에서
+`stardustfs.exe --help`, `stardustfs.exe --config <cfg> ls /`처럼 인자와 함께 실행하면
+같은 터미널에 CLI 출력이 나온다. GUI 서브시스템 exe라 cmd/PowerShell이 종료를 기다리지
+않으므로, 종료 코드가 필요하면 `start /wait stardustfs.exe ...`(cmd) 또는
+`Start-Process -Wait -PassThru`(PowerShell)를 쓴다.
 
 ## 설치
 

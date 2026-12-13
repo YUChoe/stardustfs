@@ -195,6 +195,10 @@ class FormDialog:
             pass
 
     def close(self) -> None:
+        # 암호 입력은 창이 닫히는 즉시 지운다(메모리에 오래 남기지 않는다).
+        for field in self.fields:
+            if field.kind == PASSWORD:
+                self._vars[field.key].set("")
         try:
             self.win.destroy()
         except tk.TclError:

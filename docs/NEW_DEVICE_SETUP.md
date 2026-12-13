@@ -57,7 +57,7 @@
 
 1. GitHub Releases에서 `stardustfs-windows-x64.zip`을 받는다.
 2. 임의 폴더에 압축을 풀면 `stardustfs\stardustfs.exe`가 생긴다.
-3. 확인: `stardustfs.exe --help`
+3. 확인: `stardustfs.exe --help` (터미널에서 실행하면 같은 창에 출력된다. 더블클릭하면 콘솔 없이 GUI만 열린다)
 
 Python 설치가 필요 없다. 이후 예시의 `python stardustfs.py`는
 `stardustfs.exe`로 바꿔 읽으면 된다.

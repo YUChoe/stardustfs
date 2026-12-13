@@ -287,7 +287,7 @@ def test_key_failure_after_enroll_opens_restore_dialog_with_banner(
 
 def test_restore_key_dialog_calls_backend(app, capture_dialog, monkeypatch):
     calls = []
-    monkeypatch.setattr(actions, "restore_key", lambda cfg, pw: calls.append(pw) or "restored")
+    monkeypatch.setattr(actions, "restore_key", lambda cfg, pw, rep=False: calls.append(pw) or "restored")
     app._restore_key()
     dlg = capture_dialog[-1]
     dlg._vars["key_pw"].set("my-backup-pw")
@@ -309,7 +309,7 @@ def test_problem_banners_state_actions_in_words_and_do_not_stack(app, tmp_path):
     client_state.set_state(db, client_state.KEY, "mismatch", "x")
     app._show_client_problems()
     assert app._banner_message == app.t["state_key_mismatch"]
-    assert "restore --replace" in app.t["state_key_mismatch"]
+    assert app.t["restore_key_replace"].split(" (")[0] in app.t["state_key_mismatch"]
 
 
 def test_account_button_switches_between_enroll_and_logout(app, monkeypatch):
