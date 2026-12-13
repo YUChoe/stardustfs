@@ -491,7 +491,11 @@ def run_gui(config_path: str | None) -> int:
     _hide_console_if_frozen()
     root = tk.Tk()
     try:
-        StardustApp(root, config_path, instance_lock=lock)
+        # 인자 없이 더블클릭해도 직전 설정을 이어 쓴다. 없으면 첫 실행 안내를 연다.
+        config_path = config_path or prefs.last_config()
+        app = StardustApp(root, config_path, instance_lock=lock)
+        if not config_path:
+            root.after(400, app.first_run_guide)
         root.mainloop()
     finally:
         lock.release()

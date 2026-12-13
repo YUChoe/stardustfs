@@ -59,6 +59,14 @@ def lang(default: str) -> str:
     return value if value in TRANSLATIONS else default
 
 
+def last_config() -> str | None:
+    """직전에 쓴 설정 파일 경로. 파일이 사라졌으면 None(첫 실행 안내로 돌아간다)."""
+    value = load().get("config_path")
+    if isinstance(value, str) and value and os.path.isfile(value):
+        return value
+    return None
+
+
 def flag(key: str, default: bool = False) -> bool:
     """저장된 참/거짓 설정(관리 패널 접힘, 트레이 안내 완료 등)."""
     value = load().get(key)

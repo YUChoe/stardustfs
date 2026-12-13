@@ -10,10 +10,11 @@ from __future__ import annotations
 
 import logging
 import socket
-from tkinter import filedialog
+from tkinter import filedialog, messagebox
 
-from stardustlib.gui import actions
+from stardustlib.gui import actions, prefs
 from stardustlib.gui.widgets.form_dialog import (
+    BOOL,
     DIR,
     PASSWORD,
     Field,
@@ -56,6 +57,9 @@ class SessionMixin:
                 dlg.close()
                 self._adopt_config(payload)
                 self._set_status(t["nc_done"])
+                # 첫 설정 직후 곧바로 등록 창을 이어서 연다(서버가 있고 미등록일 때).
+                if values["server"] and not self._logged_in():
+                    self._enroll()
 
             self._set_status(t["nc_busy"])
             self.worker.submit(make, done)
@@ -73,6 +77,7 @@ class SessionMixin:
     def _adopt_config(self, path: str) -> None:
         """설정 파일을 현재 설정으로 채택하고 화면을 처음부터 다시 읽는다."""
         self.config_path = path
+        prefs.save(config_path=path)  # 다음 더블클릭 실행에서 바로 이어 쓴다
         self._update_title()
         self._set_vpath("/")
         self._daemon_restart_until = 0.0  # 새 설정 → 즉시 감독 시작
@@ -80,6 +85,11 @@ class SessionMixin:
         self.refresh()
         self._refresh_daemon()
         self._refresh_login_state()
+
+    def first_run_guide(self) -> None:
+        """설정이 없는 첫 실행: 새 설정 창을 바로 열어 등록까지 이어지게 한다."""
+        if not self.config_path:
+            self._new_config()
 
     # --- 인증 ---
 
@@ -173,7 +183,8 @@ class SessionMixin:
         return str(error)
 
     def _after_enroll(self, result: dict) -> None:
-        """등록 직후: 키 단계 실패면 '키 복원'으로 이어가도록 안내한다."""
+        """등록 직후: daemon을 온라인으로 다시 띄우고, 키 단계 실패면 '키 복원'을 잇는다."""
+        self._restart_daemon()
         if result.get("key_error"):
             self._show_banner(
                 self.t["enroll_key_failed"].format(reason=result["key_error"]),
@@ -192,10 +203,20 @@ class SessionMixin:
         if not self.config_path:
             self._show_banner(t["need_config"], level="warning")
             return
-        fields = (Field("key_pw", t["restore_key_pw"], PASSWORD, required=True),)
+        fields = (
+            Field("key_pw", t["restore_key_pw"], PASSWORD, required=True),
+            Field("replace", t["restore_key_replace"], BOOL),
+        )
 
         def submit(values, dlg) -> None:
             cfg = self.config_path
+            replace = bool(values["replace"])
+            if replace and not messagebox.askyesno(
+                t["restore_key_title"], t["restore_key_replace_confirm"],
+                parent=dlg.win,
+            ):
+                dlg.busy(False)
+                return
 
             def done(ok, payload):
                 if not ok:
@@ -204,14 +225,31 @@ class SessionMixin:
                 dlg.close()
                 self._set_status(t["restore_key_ok"].format(result=payload))
                 self._refresh_login_state()
+                self._restart_daemon()
 
             self._set_status(t["restore_key_busy"])
             self.worker.submit(
-                lambda: actions.restore_key(cfg, values["key_pw"]), done
+                lambda: actions.restore_key(cfg, values["key_pw"], replace), done
             )
 
         FormDialog(self, t["restore_key_title"], fields, submit,
                    ok_label=t["restore_key"])
+
+    def _restart_daemon(self) -> None:
+        """등록·키 복원 뒤 daemon을 새 자격증명/키로 다시 시작시킨다.
+
+        daemon은 기동 때 한 번만 토큰과 키를 읽으므로 등록 전에 뜬 오프라인 daemon은
+        그대로면 동기화를 시작하지 않는다. 정지 신호만 보내면 감독 루프(5초 폴링)가
+        쿨다운 없이 즉시 새로 띄운다. 꺼져 있던 경우에도 쿨다운만 풀어 곧 시작된다.
+        """
+        cfg = self.config_path
+        if not cfg:
+            return
+        self._daemon_restart_until = 0.0
+        self.worker.submit(
+            lambda: actions.daemon_signal_stop(cfg), lambda *_a: None
+        )
+
     def _after_login(self, msg: str) -> None:
         self._set_status(msg)
         self._refresh_login_state()

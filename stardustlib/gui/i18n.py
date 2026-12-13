@@ -206,7 +206,12 @@ _KO: dict[str, str] = {
     "restore_key_title": "키 복원",
     "restore_key_pw": "키 백업 암호:",
     "restore_key_busy": "키 복원 중...",
-    "restore_key_ok": "키 복원 완료({result}). daemon을 다시 시작하면 적용됩니다.",
+    "restore_key_ok": "키 복원 완료({result}). 동기화를 다시 시작합니다.",
+    "restore_key_replace": "로컬 키가 서버 백업과 다르면 교체 (기존 키는 .bak 파일로 보존)",
+    "restore_key_replace_confirm": (
+        "로컬 키 파일을 서버 백업의 키로 교체합니다. 기존 키는 같은 폴더에 "
+        ".bak 파일로 보존됩니다. 계속할까요?"
+    ),
     "state_enrollment_required": (
         "이 기기는 폐기되었거나 인증이 만료되어 온라인 기능을 멈췄습니다. "
         "웹 대시보드에서 재등록 코드를 받아 '기기 등록'을 다시 하세요."
@@ -216,7 +221,7 @@ _KO: dict[str, str] = {
     ),
     "state_key_mismatch": (
         "서버 데이터와 로컬 키가 맞지 않아 동기화를 중단했습니다(로컬 키는 그대로). "
-        "복구: 'stardustfs key restore --replace'"
+        "복구: '파일 > 키 복원...' 에서 '로컬 키가 서버 백업과 다르면 교체'를 선택하세요."
     ),
     "state_sync_rejected": (
         "서버가 동기화 쓰기를 거부했습니다. 클라이언트와 서버 버전을 확인하세요."
@@ -438,7 +443,15 @@ _EN: dict[str, str] = {
     "restore_key_title": "Restore Key",
     "restore_key_pw": "Key backup password:",
     "restore_key_busy": "Restoring key...",
-    "restore_key_ok": "Key restored ({result}). Restart the daemon to apply it.",
+    "restore_key_ok": "Key restored ({result}). Restarting sync.",
+    "restore_key_replace": (
+        "Replace the local key if it differs from the server backup "
+        "(the old key is kept as a .bak file)"
+    ),
+    "restore_key_replace_confirm": (
+        "This replaces the local key file with the key from the server backup. "
+        "The old key is kept as a .bak file in the same folder. Continue?"
+    ),
     "state_enrollment_required": (
         "This device was revoked or its sign-in expired, so online features are "
         "paused. Get a re-enrolment code from the web dashboard and register "
@@ -450,8 +463,8 @@ _EN: dict[str, str] = {
     ),
     "state_key_mismatch": (
         "The server data does not match the local key, so syncing has stopped "
-        "(the local key is unchanged). To recover, run: "
-        "stardustfs key restore --replace"
+        "(the local key is unchanged). To recover, use File > Restore Key... "
+        "and tick the option to replace the local key."
     ),
     "state_sync_rejected": (
         "The server rejected a sync write. Check the client and server versions."

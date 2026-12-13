@@ -55,8 +55,14 @@ def enroll(
     }
 
 
-def restore_key(config_path: str, key_password: str) -> str:
-    """서버 키 백업에서 키를 복원한다(로컬 키가 없을 때만 기록, 다르면 중단)."""
+def restore_key(
+    config_path: str, key_password: str, replace: bool = False
+) -> str:
+    """서버 키 백업에서 키를 복원한다(로컬 키가 없을 때만 기록, 다르면 중단).
+
+    replace=True 는 사용자가 GUI에서 명시적으로 확인한 경우만 쓴다. 기존 키 파일은
+    ``.bak-<timestamp>`` 로 보존한 뒤 교체한다.
+    """
     from stardustlib import client_state, key_setup
     from stardustlib.auth_client import AuthClient
     from stardustlib.credential_store import CredentialStore
@@ -84,8 +90,12 @@ def restore_key(config_path: str, key_password: str) -> str:
         try:
             if not auth.load_from_store():
                 raise RuntimeError("등록된 기기가 아닙니다. 먼저 기기 등록을 하세요.")
-            prompts = key_setup.KeyPrompts(lambda: key_password, password)
-            return await key_setup.restore_key(auth, key_file, prompts)
+            prompts = key_setup.KeyPrompts(
+                lambda: key_password, password, confirm_replace=lambda: True
+            )
+            return await key_setup.restore_key(
+                auth, key_file, prompts, replace=replace
+            )
         finally:
             await auth.close()
 

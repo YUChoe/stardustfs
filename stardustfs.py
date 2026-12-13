@@ -33,6 +33,11 @@ def main() -> None:
     단발 CLI 명령(ls/df/...)이면 해당 명령을 실행한다. `--config`는 서브커맨드
     앞에 둔다 (예: `stardustfs.py --config dev-config.json ls /`).
     """
+    # windowed(--noconsole) exe: CLI 인자가 있으면 부모 콘솔에 연결한다(frozen Windows만).
+    from stardustlib.console_attach import attach_parent_console
+
+    attach_parent_console()
+
     # Windows 콘솔(cp1252 등)에서 한글 출력 시 UnicodeEncodeError 방지.
     for _stream in (sys.stdout, sys.stderr):
         if hasattr(_stream, "reconfigure"):
