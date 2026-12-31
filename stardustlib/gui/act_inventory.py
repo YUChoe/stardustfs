@@ -8,9 +8,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 from stardustlib.config_loader import ConfigLoader
+from stardustlib.device_manager import source_type_of
 from stardustlib.gui.act_core import _offline_session
+
+logger = logging.getLogger(__name__)
 
 
 def _split_inventory(devices: list[dict]) -> tuple[list[dict], list[dict]]:
@@ -51,6 +55,16 @@ def _daemon_live_sources(metadata_db: str) -> dict:
     return {r["source_id"]: r for r in rows if r.get("source_id")}
 
 
+def _self_device_id(config: dict) -> str | None:
+    """등록 때 받은 이 기기의 id.
+
+    이름은 웹에서 바뀌거나 같은 이름의 기기가 있을 수 있어 식별에 쓰지 않는다.
+    """
+    from stardustlib.credential_store import CredentialStore
+
+    return (CredentialStore(config["metadata_db"]).load() or {}).get("device_id")
+
+
 def _local_live_sources(config_path: str) -> list[dict]:
     """서버 미도달(강등) 시 이 디바이스의 로컬 소스를 라이브로 구성한다."""
     session = _offline_session(config_path)
@@ -68,7 +82,7 @@ def _local_live_sources(config_path: str) -> list[dict]:
             "device": "",  # 이 기기(라벨은 GUI에서)
             "source_id": s.source_id,
             "path": s.path,  # 사람이 읽을 이름을 만들 때 쓴다(이 기기 소스만 안다)
-            "type": "loopback",
+            "type": source_type_of(s),
             "total": total,
             "used": used,
             "state": "ready" if getattr(s, "is_active", False) else "initializing",
@@ -81,11 +95,12 @@ def _local_live_sources(config_path: str) -> list[dict]:
 async def _registry_token(config: dict, server_url: str):
     """레지스트리 조회용 토큰과 AuthClient를 준비한다.
 
-    저장된 자격이 없거나 갱신이 실패하면 (None, None) — 호출자는 강등 처리한다.
+    등록되지 않았거나 재등록이 필요하면 (None, None) — 호출자는 강등 처리한다.
+    서버에 닿지 못한 오류는 그대로 올린다.
     """
     from stardustlib.auth_client import AuthClient
     from stardustlib.credential_store import CredentialStore
-    from stardustlib.exceptions import AuthenticationError
+    from stardustlib.exceptions import EnrollmentRequiredError
 
     store = CredentialStore(config["metadata_db"])
     auth = AuthClient(server_url, credential_store=store)
@@ -94,9 +109,12 @@ async def _registry_token(config: dict, server_url: str):
         return None, None
     try:
         return auth, await auth.get_valid_token()
-    except AuthenticationError:
+    except EnrollmentRequiredError:
         await auth.close()
         return None, None
+    except BaseException:
+        await auth.close()
+        raise
 
 
 def storage_overview(config_path: str) -> dict:
@@ -109,14 +127,11 @@ def storage_overview(config_path: str) -> dict:
     config = ConfigLoader(config_path).load()
     server = config.get("server")
     server_url = server.get("url") if isinstance(server, dict) else None
-    device_name = server.get("device_name", "") if isinstance(server, dict) else ""
     if not server_url:
         return {"sources": _local_live_sources(config_path), "online": False}
 
     async def run_registry():
         import httpx
-
-        from stardustlib.cli.session import _identify_self
 
         auth, token = await _registry_token(config, server_url)
         if auth is None:
@@ -132,7 +147,7 @@ def storage_overview(config_path: str) -> dict:
             srcs = srcs_resp.json() if srcs_resp.status_code < 400 else []
         finally:
             await auth.close()
-        self_id = _identify_self(devs, device_name)
+        self_id = _self_device_id(config)
         out: list[dict] = []
         for s in srcs:
             did = s.get("device_id")
@@ -162,8 +177,9 @@ def storage_overview(config_path: str) -> dict:
 def storage_and_devices(config_path: str) -> dict:
     """디바이스(전체) + 각 디바이스의 소스를 병합해 반환한다(메인 창 하단 패널용).
 
-    {"online": bool, "devices": [{id, name, online, self,
+    {"online": bool, "server": str, "devices": [{id, name, online, self,
         sources: [{source_id, type, total, used, state, online}]}]}
+    server: connected | unreachable | signed_out | offline(서버 없이 쓰는 설정).
     레지스트리 단일 원천이라 모든 디바이스에서 동일. online=False면 서버 미도달로
     이 기기 로컬 라이브만 보여주는 강등 모드다.
     """
@@ -172,9 +188,9 @@ def storage_and_devices(config_path: str) -> dict:
     server_url = server.get("url") if isinstance(server, dict) else None
     device_name = server.get("device_name", "") if isinstance(server, dict) else ""
 
-    def _degraded() -> dict:
+    def _degraded(reason: str) -> dict:
         srcs = _local_live_sources(config_path)
-        return {"online": False, "devices": [{
+        return {"online": False, "server": reason, "devices": [{
             "id": None, "name": device_name or "이 기기",
             "online": True, "self": True,
             "sources": [
@@ -187,7 +203,7 @@ def storage_and_devices(config_path: str) -> dict:
         }]}
 
     if not server_url:
-        return _degraded()
+        return _degraded("offline")
 
     async def run():
         import httpx
@@ -208,7 +224,8 @@ def storage_and_devices(config_path: str) -> dict:
                 dr = await client.get(f"{server_url}/devices", headers=headers)
                 sr = await client.get(
                     f"{server_url}/devices/sources", headers=headers)
-            devs = dr.json() if dr.status_code < 400 else []
+            dr.raise_for_status()  # 빈 목록을 '기기 없음'으로 보이지 않게 한다
+            devs = dr.json()
             srcs = sr.json() if sr.status_code < 400 else []
         finally:
             await auth.close()
@@ -216,15 +233,14 @@ def storage_and_devices(config_path: str) -> dict:
 
     try:
         data = asyncio.run(run())
-    except Exception:  # noqa: BLE001
-        data = None
+    except Exception as e:  # noqa: BLE001 — 화면에는 강등 상태로 보인다
+        logger.info("디바이스 목록 조회 실패: %s: %s", type(e).__name__, e)
+        return _degraded("unreachable")
     if data is None:
-        return _degraded()
-
-    from stardustlib.cli.session import _identify_self
+        return _degraded("signed_out")
 
     devs, srcs = data
-    self_id = _identify_self(devs, device_name)
+    self_id = _self_device_id(config)
     by_dev: dict = {}
     for s in srcs:
         by_dev.setdefault(s.get("device_id"), []).append({
@@ -248,6 +264,7 @@ def storage_and_devices(config_path: str) -> dict:
             if fresh.get("used") is not None:
                 src["used"] = fresh["used"]
             src["state"] = fresh.get("state", src["state"])
+            src["online"] = True
     # 소스 경로는 레지스트리 응답에 없다. 이 기기 소스만 로컬에서 알 수 있으므로
     # 여기서 채워 화면에 사람이 읽을 이름을 보여 준다(다른 기기 소스는 ID 유지).
     if self_id:
@@ -265,10 +282,11 @@ def storage_and_devices(config_path: str) -> dict:
         devices.append({
             "id": did,
             "name": d.get("name") or (did[:8] if did else "?"),
-            "online": bool(d.get("is_online")),
+            # 이 PC는 daemon이 응답하면 켜진 것이다. 서버 기록은 heartbeat만큼 늦다.
+            "online": bool(d.get("is_online") or (live and did == self_id)),
             "self": bool(did and did == self_id),
             "sources": sorted(
                 by_dev.get(did, []), key=lambda x: x["source_id"] or ""),
         })
     devices.sort(key=lambda r: (not r["self"], r["name"] or ""))
-    return {"online": True, "devices": devices}
+    return {"online": True, "server": "connected", "devices": devices}

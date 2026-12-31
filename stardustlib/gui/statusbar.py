@@ -46,6 +46,8 @@ class StatusBarMixin:
             side="left", fill="y", padx=8)
         self.storage_label = ttk.Label(statusbar, text="")
         self.storage_label.pack(side="left")
+        self._storage_detail = ""
+        tooltip.attach(self.storage_label, lambda: self._storage_detail)
         ttk.Separator(statusbar, orient="vertical").pack(
             side="left", fill="y", padx=8)
         self.device_label = ttk.Label(statusbar, text="")
@@ -60,6 +62,7 @@ class StatusBarMixin:
         # '디바이스: 1/2 온라인'과 '백업 중: …'이 한 문장처럼 붙어 읽혔다).
         self.status = ttk.Label(statusbar, text="", anchor="w")
         self.status.pack(side="right", padx=(16, 0))
+        tooltip.attach(self.status, lambda: self.status.cget("text"))  # 잘린 문구 확인
         self.progress = ttk.Progressbar(
             statusbar, mode="determinate", length=110)
         # 진행 중에만 pack한다(_set_progress).
@@ -75,7 +78,27 @@ class StatusBarMixin:
         self._banner_count = 0
 
     def _set_status(self, text: str) -> None:
+        """사용자가 시작한 작업의 상태."""
+        self._result_shown = False
         self.status.config(text=text)
+
+    def _set_result(self, text: str) -> None:
+        """작업 결과. 다음 작업을 시작할 때까지 남긴다."""
+        self._set_status(text)
+        self._result_shown = True
+
+    def _set_idle(self, text: str) -> None:
+        """백그라운드 갱신의 상태. 결과·업로드 진행 문구는 덮지 않는다."""
+        if not self._result_shown and not self._uploading:
+            self.status.config(text=text)
+
+    def _show_server_state(self, state: str) -> None:
+        """서버에 닿지 못할 때 기기 수 대신 그 사실을 표시한다."""
+        self._server_state = state
+        key = {"unreachable": "server_unreachable", "signed_out": "server_signed_out",
+               "offline": "server_offline_mode"}.get(state)
+        if key:
+            self.device_label.config(text=self.t[key])
 
     def _show_device_summary(self, s: dict) -> None:
         """디바이스 온라인/전체 요약을 상태바에 표시한다."""
@@ -155,7 +178,7 @@ class StatusBarMixin:
         """
         try:
             self._show_client_problems()
-            if self.config_path and self._logged_in():
+            if self._ready():
                 m = actions.metadata_mtime(self.config_path)
                 if m > self._last_meta_mtime:
                     self._last_meta_mtime = m
@@ -181,7 +204,7 @@ class StatusBarMixin:
             # 진행이 끝났으면 상태바를 기본 문구로 되돌리고 최종 용량을 반영한다.
             if self._showing_progress:
                 self._showing_progress = False
-                self._set_status(self.t["ready"])
+                self._set_idle(self.t["ready"])
                 self._set_progress(0, 0)
                 self._refresh_mgmt()
             return
@@ -195,5 +218,5 @@ class StatusBarMixin:
             self._refresh_mgmt()
         self._showing_progress = True
         done, total = payload.get("done", 0), payload.get("total", 0)
-        self._set_status(self.t[key].format(name=name, done=done, total=total))
+        self._set_idle(self.t[key].format(name=name, done=done, total=total))
         self._set_progress(done, total)

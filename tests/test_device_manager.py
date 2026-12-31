@@ -260,6 +260,22 @@ class TestHeartbeat:
         await device_manager.stop()
 
     @pytest.mark.asyncio
+    async def test_first_heartbeat_is_sent_at_once(self, device_manager):
+        """시작 직후 바로 온라인으로 보이도록 간격을 기다리지 않는다."""
+        import asyncio
+
+        sent = asyncio.Event()
+
+        async def send():
+            sent.set()
+
+        device_manager._device_id = "dev-123"
+        device_manager._send_heartbeat = send
+        await device_manager.start_heartbeat()
+        await asyncio.wait_for(sent.wait(), timeout=2)
+        await device_manager.stop()
+
+    @pytest.mark.asyncio
     async def test_stop_cancels_heartbeat(self, device_manager):
         """stop() 호출 시 heartbeat 태스크가 취소된다."""
         device_manager._device_id = "dev-123"

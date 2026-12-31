@@ -24,6 +24,8 @@ import threading
 import time
 from collections.abc import Awaitable, Callable
 
+from stardustlib.file_util import try_lock, unlock
+
 logger = logging.getLogger(__name__)
 
 _TICK_SECONDS = 1.0          # 정지 신호 확인 주기
@@ -42,6 +44,10 @@ def _stop_path(metadata_db: str) -> str:
 
 def _reload_path(metadata_db: str) -> str:
     return metadata_db + ".daemon.reload"
+
+
+def _lock_path(metadata_db: str) -> str:
+    return metadata_db + ".daemon.lock"
 
 
 def write_control(path: str, started_at: float, heartbeat_at: float) -> bool:
@@ -179,6 +185,27 @@ class _StartupBeacon:
 # 이 프로세스가 잡은 startup 비콘(프로세스당 daemon은 하나뿐이라 모듈 전역).
 _beacon: _StartupBeacon | None = None
 
+# 이 프로세스가 유일한 daemon임을 보장하는 락 (경로, fd). claim부터 프로세스가 끝나거나
+# 반납할 때까지 쥔다. 제어 파일의 heartbeat는 절전·과부하로 끊길 수 있어, 그것만으로는
+# 두 번째 daemon이 저장소를 여는 일을 막지 못한다.
+_owner_lock: tuple[str, int] | None = None
+
+
+def _release_owner_lock() -> None:
+    global _owner_lock
+    if _owner_lock is not None:
+        unlock(*_owner_lock)
+        _owner_lock = None
+
+
+def _clear_sentinels(metadata_db: str) -> None:
+    """이전 실행이 남긴 정지·리로드 센티넬을 지운다."""
+    for path in (_stop_path(metadata_db), _reload_path(metadata_db)):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
 
 def claim(metadata_db: str) -> bool:
     """이 프로세스를 유일한 daemon으로 등록한다. 이미 살아 있으면 False.
@@ -192,13 +219,22 @@ def claim(metadata_db: str) -> bool:
     제어 파일을 쓰지 못하면(권한/잠금) False를 반환한다 — 자기 존재를 알릴 수
     없는 daemon은 중복 판정 대상이 되지 않으므로 기동하지 않는다.
     """
-    global _beacon
+    global _beacon, _owner_lock
     if read_status(metadata_db).get("running"):
         return False
 
+    lock_path = _lock_path(metadata_db)
+    fd = try_lock(lock_path)
+    if fd is None:
+        logger.warning("응답이 없는 daemon이 아직 저장소를 쥐고 있습니다: %s", lock_path)
+        return False
+    _owner_lock = (lock_path, fd)
+
+    _clear_sentinels(metadata_db)  # 이후에 오는 정지 요청은 기동 중이어도 지킨다
     started = time.time()
     control = _control_path(metadata_db)
     if not _write_control(control, started, started):
+        _release_owner_lock()
         return False
 
     _beacon = _StartupBeacon(control, started)
@@ -209,14 +245,14 @@ def claim(metadata_db: str) -> bool:
 def release_claim(metadata_db: str) -> None:
     """claim 이후 startup이 실패했을 때 제어 파일을 반납한다."""
     global _beacon
-    if _beacon is None:
-        return
-    _beacon.release()
-    _beacon = None
-    try:
-        os.remove(_control_path(metadata_db))
-    except OSError:
-        pass
+    if _beacon is not None:
+        _beacon.release()
+        _beacon = None
+        try:
+            os.remove(_control_path(metadata_db))
+        except OSError:
+            pass
+    _release_owner_lock()
 
 
 class _StopState:
@@ -230,24 +266,25 @@ async def serve(
     metadata_db: str,
     cleanup: Callable[[], Awaitable[None]],
     on_reload: Callable[[], Awaitable[None]] | None = None,
-) -> None:
+    finished: asyncio.Event | None = None,
+) -> bool:
     """제어 파일을 쓰고 정지 신호까지 heartbeat 루프를 돈 뒤 cleanup을 실행한다.
 
     정지 신호: SIGINT/SIGTERM(가능한 플랫폼) 또는 정지 센티넬 파일.
+    finished: 켜지면 다른 모드로 다시 시작하기 위해 끝난다. 이때는 제어 파일과 heartbeat를
+    비콘으로 넘겨 소유권을 유지하고 True를 반환한다. 호출자는 곧바로 다시 기동해야 한다.
+    정지 요청이 겹치면 정지가 우선이며 False를 반환한다.
     리로드 신호: 리로드 센티넬 파일 → on_reload 콜백 실행(있으면) 후 센티넬 제거.
     종료 시 cleanup 코루틴 실행 후 제어/센티넬 파일을 정리한다.
     """
+    global _beacon
     control = _control_path(metadata_db)
     stop = _stop_path(metadata_db)
     reload_sentinel = _reload_path(metadata_db)
 
-    # 이전 실행의 잔존 센티넬 제거
-    for sentinel in (stop, reload_sentinel):
-        if os.path.exists(sentinel):
-            try:
-                os.remove(sentinel)
-            except OSError:
-                pass
+    # claim이 이미 치웠으면 지금 있는 센티넬은 기동 중에 온 요청이므로 남겨 둔다.
+    if _beacon is None:
+        _clear_sentinels(metadata_db)
 
     state = _StopState()
 
@@ -266,21 +303,23 @@ async def serve(
             pass
 
     # startup 비콘이 있으면 이어받는다(기동 시각 승계 후 자체 루프로 전환).
-    global _beacon
     started = time.time()
     if _beacon is not None:
         started = _beacon.started
         _beacon.release()
         _beacon = None
 
-    _write_control(control, started, started)
+    # heartbeat는 지금 시각이다. 기동 시각을 쓰면 기동이 길었거나 재시작한 daemon이
+    # 응답 없음으로 보여 감시자가 하나 더 띄운다.
+    _write_control(control, started, time.time())
     logger.info(
         "daemon 시작: pid=%d (정지: Ctrl+C 또는 'daemon stop')", os.getpid()
     )
 
     try:
         tick = 0
-        while not state.requested and not os.path.exists(stop):
+        while (not state.requested and not os.path.exists(stop)
+               and not (finished is not None and finished.is_set())):
             await asyncio.sleep(_TICK_SECONDS)
             tick += 1
             if tick % _HEARTBEAT_EVERY_TICKS == 0:
@@ -302,11 +341,22 @@ async def serve(
                         )
     finally:
         logger.info("daemon 종료 중...")
+        # 정리가 길어져도 heartbeat가 끊기지 않게 한다. 끊기면 저장소를 닫기 전에
+        # 감시자가 새 daemon을 띄운다.
+        _write_control(control, started, time.time())
+        beacon = _StartupBeacon(control, started)
+        beacon.start()
         try:
             await cleanup()
         except Exception as e:  # noqa: BLE001
             logger.error("daemon cleanup 중 예외: %s", e, exc_info=True)
-        for path in (control, stop, reload_sentinel):
+        handover = (finished is not None and finished.is_set()
+                    and not state.requested and not os.path.exists(stop))
+        if handover:
+            _beacon = beacon
+        else:
+            beacon.release()
+        for path in () if handover else (control, stop, reload_sentinel):
             try:
                 if os.path.exists(path):
                     os.remove(path)
@@ -317,4 +367,9 @@ async def serve(
                 signal.signal(sig, prev)
             except (ValueError, OSError):
                 pass
-        logger.info("daemon 종료 완료")
+        if handover:
+            logger.info("daemon 재시작을 위해 소유권을 유지합니다")
+        else:
+            _release_owner_lock()
+            logger.info("daemon 종료 완료")
+    return handover

@@ -11,8 +11,13 @@ import json
 import os
 
 from stardustlib.config_loader import ConfigLoader
+from stardustlib.file_util import write_json_atomic
 from stardustlib.gui.act_auth import is_logged_in
 from stardustlib.gui.act_core import _run_online, _rw_session, invalidate
+
+
+class ConfigExistsError(OSError):
+    """고른 폴더에 이미 설정 파일이 있다(덮어쓰면 기존 등록·스토리지 설정을 잃는다)."""
 
 
 # --- 초기 설정 생성 (닭-달걀 해소: 설정이 없을 때 새로 만든다) ---
@@ -31,8 +36,12 @@ def create_config(
       기기 등록(enroll) 때 서버 응답에 따라 생성/복원한다. 서버가 없으면(오프라인 전용)
       master.key를 새로 생성한다. generate_key는 이 기본값을 덮어쓰는 테스트/스크립트용.
     - server_url이 비면 오프라인 전용 설정(server.url=null).
+    - 폴더에 config.json이 이미 있으면 덮어쓰지 않고 ConfigExistsError를 낸다.
     """
     base = os.path.abspath(base_dir)
+    cfg_path = os.path.join(base, "config.json")
+    if os.path.exists(cfg_path):
+        raise ConfigExistsError(cfg_path)
     storage = os.path.join(base, "storage")
     os.makedirs(storage, exist_ok=True)
 
@@ -54,9 +63,7 @@ def create_config(
         "sync": {"interval_seconds": 30, "conflict_strategy": "copy"},
         "p2p": {"port": p2p_port, "enabled": True},
     }
-    cfg_path = os.path.join(base, "config.json")
-    with open(cfg_path, "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=2, ensure_ascii=False)
+    write_json_atomic(cfg_path, config)
     return cfg_path
 
 
@@ -73,8 +80,7 @@ def _save_sources(config_path: str, sources: list[dict]) -> None:
     with open(config_path, encoding="utf-8") as f:
         data = json.load(f)
     data["sources"] = sources
-    with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+    write_json_atomic(config_path, data)
 
 
 def add_source(

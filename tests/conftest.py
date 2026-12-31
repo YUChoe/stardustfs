@@ -22,6 +22,14 @@ def isolated_prefs(tmp_path, monkeypatch):
     monkeypatch.setattr(prefs, "_path", lambda: str(tmp_path / "gui-prefs.json"))
 
 
+@pytest.fixture(autouse=True)
+def no_real_daemon(monkeypatch):
+    """GUI의 감독 루프가 테스트 설정으로 실제 daemon 프로세스를 띄우지 않게 한다."""
+    from stardustlib.gui import actions
+
+    monkeypatch.setattr(actions, "daemon_start", lambda _cfg: 0)
+
+
 @pytest.fixture(scope="session")
 def gui_app():
     """세션 전체가 공유하는 StardustApp(설정 없이도 위젯은 모두 생성된다)."""

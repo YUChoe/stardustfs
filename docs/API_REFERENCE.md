@@ -9,14 +9,12 @@
 | 함수 | 설명 |
 |------|------|
 | `main()` | argparse 진입점. 서브커맨드 없으면 GUI(인자 없음) 또는 daemon(`--config` 지정) |
-| `startup_v2(config, config_path)` | daemon 초기화 시퀀스: 인증 → 키 복원 → 코어 조립 → 키 백업 → device 등록 → 복제 정책 → 동기화 → P2P/홀펀칭/릴레이 → 스케줄러 → 제어 채널 |
-| `_build_core(config, *, read_only=False)` | `(storage_pool, metadata_store, encryption_engine, db_key)` 조립. 실패 시 `sys.exit(1)` |
+| `startup_v2(config, config_path)` | daemon 초기화 시퀀스: 인증 → 키 파일 확인 → 코어 조립 → device 확인 → 복제 정책 → 동기화 → P2P/홀펀칭/릴레이 → 스케줄러 → 제어 채널 |
+| `_build_core(config, *, read_only=False)` | `(storage_pool, metadata_store, encryption_engine, db_key)` 조립. 실패 시 `CoreInitError`(종료는 daemon/CLI 진입점이 정한다) |
 | `_build_local_sources(config, *, read_only=False)` | 설정의 로컬 소스(directory/loopback) 생성·initialize |
-| `_mount_remote_sources(...)` | 설정의 remote 소스 + 내 다른 device 자동 마운트 |
-| `_restore_key_from_server(auth_client, key_file_path, logger)` | `GET /sync/key` blob을 백업 암호로 복호화해 키 파일 생성 |
-| `_backup_key_to_server(auth_client, key_file_path, logger)` | 키를 백업 암호로 암호화해 업로드(서버에 이미 있으면 유지) |
+| `_mount_remote_sources(...)` | 설정의 remote 소스 + 내 다른 device 자동 마운트. `RemoteMounter`를 돌려주며, daemon은 이것으로 나중에 등록된 device도 30초마다(모르는 device를 읽을 때는 즉시) 마운트한다 |
 
-`_build_core`/`_mount_remote_sources`/`_restore_key_from_server`는 CLI 세션과 GUI 백엔드도
+`_build_core`/`_mount_remote_sources`는 CLI 세션과 GUI 백엔드도
 호출하는 내부 공유 함수다.
 
 ## 스토리지
@@ -299,7 +297,7 @@ AES-256-GCM. blob 구조는 `salt(16) + iv(12) + tag(16) + ciphertext`.
   마운트·(선택) 초기 동기화까지. 실패 시 오프라인 강등(`online=False`).
 - `commands`: 명령 핸들러(`cmd_ls`, `cmd_df`, `cmd_status`, `cmd_devices`, `cmd_put`,
   `cmd_get`, `cmd_rm`, `cmd_mkdir`, `cmd_mv`, `cmd_cp`, `cmd_backup`, `cmd_restore`,
-  `cmd_heal`, `cmd_logout`). `commands_security`: `cmd_enroll`, `cmd_key`(restore/rewrap/upgrade-backup),
+  `cmd_heal`, `cmd_logout`). `commands_security`: `cmd_enroll`, `cmd_key`(restore/backup/rewrap/upgrade-backup),
   `cmd_metadata`(versions/restore). `login` 은 제거됐다. `format`은 출력 포매터.
 
 ### `gui/`
@@ -311,7 +309,8 @@ Tkinter 데스크톱 파일탐색기. 백엔드 동작은 `actions`가 재노출
 | `app` | 메인 창·메뉴·폴링 루프 |
 | `session`, `panel_files`, `panel_mgmt`, `statusbar`, `file_ops`, `widgets/` | 화면 영역별 구성 |
 | `act_core` | 세션 개방·캐시, 온라인 실행 래퍼, 목록 조회(`browse`, `invalidate`, `metadata_mtime`, `RemotePathExists`) |
-| `act_auth` | `enroll(config, code, server_url, key_password, key_password_confirm="")`, `restore_key(config, key_password)`, `logout`, `is_logged_in`, `account_label`, `client_problems` |
+| `act_auth` | `logout`, `is_logged_in`, `account_label`, `client_problems` |
+| `act_setup` | `setup_state`(no_config/enroll/key/ready), `enroll_code`, `connect_new`, `key_status`, `create_key`, `restore_key`, `change_password`, `default_base_dir` |
 | `act_storage` | `create_config(base_dir, server_url, device_name, generate_key=None, p2p_port=9090)`(서버가 있으면 키를 만들지 않는다), `list_sources`, `add_source`, `create_storage_image`, `delete_storage_image`, `detach_source` |
 | `act_files` | `put_file`, `get_file`, `mkdir`, `remove_many`, `move`, `copy` (전송은 daemon 제어 채널에 위임) |
 | `act_daemon` | `daemon_status`, `daemon_start`, `daemon_signal_stop`, `daemon_signal_reload` |

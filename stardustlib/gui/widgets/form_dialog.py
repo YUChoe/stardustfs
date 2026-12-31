@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from tkinter import filedialog, ttk
 
 from stardustlib.gui import theme
+from stardustlib.gui.widgets.placement import centre_on
 
 # 필드 종류.
 TEXT = "text"
@@ -39,6 +40,8 @@ class Field:
     # DIR/SAVE 선택 다이얼로그 제목, INT 최솟값.
     pick_title: str = ""
     minimum: int = 0
+    # 기본값으로 충분한 입력은 '고급'에 접어 둔다.
+    advanced: bool = False
 
 
 class FormDialog:
@@ -52,11 +55,17 @@ class FormDialog:
         submit: Callable[[dict, "FormDialog"], None],
         *,
         ok_label: str | None = None,
+        intro: str = "",
+        note: str = "",
+        validate: Callable[[dict], str | None] | None = None,
     ) -> None:
+        """intro/note는 입력 위/아래의 안내문, validate는 제출 전 검사(사유 반환)."""
         self.app = app
         self.t = app.t
         self.fields = list(fields)
         self._submit = submit
+        self._check = validate
+        self._intro, self._note = intro, note
         self._vars: dict[str, tk.Variable] = {}
         self._build(title, ok_label or self.t["form_ok"])
 
@@ -65,6 +74,7 @@ class FormDialog:
     def _build(self, title: str, ok_label: str) -> None:
         win = tk.Toplevel(self.app.root)
         self.win = win
+        win.withdraw()  # 위치를 정한 뒤 표시한다(centre_on)
         win.title(title)
         win.resizable(False, False)
         self.app.make_modal(win, self.app.root)
@@ -72,11 +82,24 @@ class FormDialog:
         body = ttk.Frame(win, padding=(14, 12))
         body.pack(fill="both", expand=True)
 
+        if self._intro:
+            ttk.Label(body, text=self._intro, wraplength=380,
+                      justify="left").pack(fill="x", pady=(0, 6))
         first: tk.Widget | None = None
         for field in self.fields:
+            if field.advanced:
+                continue
             widget = self._add_field(body, field)
             if first is None and field.kind != BOOL:
                 first = widget
+        self._add_advanced(body)
+        if self._note:
+            ttk.Label(
+                body, text=self._note, wraplength=380, justify="left",
+                foreground=theme.text_colour(
+                    "fg_subtle",
+                    dark=getattr(self.app, "theme", "dark") == "dark"),
+            ).pack(fill="x", pady=(10, 0))
 
         # 오류 표시 자리. 실패해도 창을 닫지 않고 여기에 사유를 남긴다.
         self.error_label = ttk.Label(
@@ -94,12 +117,38 @@ class FormDialog:
         self.cancel_btn.pack(side="right")
         self.ok_btn = ttk.Button(btns, text=ok_label, command=self._on_ok)
         self.ok_btn.pack(side="right", padx=(0, 6))
+        self.cancel_btn.lift()  # Tab 순서를 확인 → 취소로 맞춘다
 
         win.bind("<Return>", lambda _e: self._on_ok())
         win.bind("<Escape>", lambda _e: self.close())
         win.protocol("WM_DELETE_WINDOW", self.close)
+        centre_on(win, self.app.root)
         if first is not None:
             first.focus_set()
+
+    def _add_advanced(self, body) -> None:
+        """'고급' 토글과 접힌 입력들. 해당 필드가 없으면 만들지 않는다."""
+        fields = [f for f in self.fields if f.advanced]
+        if not fields:
+            return
+        holder = ttk.Frame(body)
+        holder.pack(fill="x", pady=(8, 0))
+        panel = ttk.Frame(holder)
+
+        def toggle() -> None:
+            opened = panel.winfo_manager() != ""
+            if opened:
+                panel.pack_forget()
+            else:
+                panel.pack(fill="x")
+            button.config(text=("▸ " if opened else "▾ ") + self.t["form_advanced"])
+
+        button = ttk.Button(holder, text="▸ " + self.t["form_advanced"],
+                            style="Toolbutton", command=toggle)
+        button.pack(anchor="w")
+        panel.lift()  # Tab 순서(쌓임 순서)를 토글 → 고급 입력으로 맞춘다
+        for field in fields:
+            self._add_field(panel, field)
 
     def _add_field(self, parent, field: Field) -> tk.Widget:
         """필드 한 줄(라벨 + 입력)을 만들고 입력 위젯을 반환한다."""
@@ -163,7 +212,7 @@ class FormDialog:
                 if int(raw) < field.minimum:
                     return self.t["form_min"].format(
                         label=field.label, minimum=field.minimum)
-        return None
+        return self._check(self.values()) if self._check else None
 
     def _on_ok(self) -> None:
         if "disabled" in self.ok_btn.state():
@@ -187,12 +236,16 @@ class FormDialog:
             pass
 
     def error(self, message: str) -> None:
-        """창 안에 사유를 표시한다(입력값은 그대로 유지)."""
+        """창 안에 사유를 표시한다(입력값은 그대로 유지).
+
+        처리하는 동안 사용자가 창을 닫았으면 메인 창의 배너로 알린다.
+        """
         self.busy(False)
         try:
             self.error_label.config(text=message)
-        except tk.TclError:
-            pass
+        except tk.TclError:  # 이미 닫힘
+            if message:
+                self.app._show_banner(message, level="warning")
 
     def close(self) -> None:
         # 암호 입력은 창이 닫히는 즉시 지운다(메모리에 오래 남기지 않는다).

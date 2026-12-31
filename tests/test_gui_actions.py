@@ -366,6 +366,8 @@ class _ProgressStub:
     def _set_status(self, text: str) -> None:
         self.status_text = text
 
+    _set_idle = _set_status
+
     def _set_progress(self, done: int, total: int) -> None:
         self.progress_shown = (done, total)
 
@@ -546,6 +548,9 @@ class _MgmtStub:
 
     def _show_device_summary(self, s: dict) -> None:
         self.summaries.append(s)
+
+    def _show_server_state(self, _state: str) -> None:
+        pass
 
 
 def test_populate_mgmt_computes_device_summary(monkeypatch):

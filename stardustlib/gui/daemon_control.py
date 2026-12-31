@@ -51,8 +51,10 @@ class DaemonControlMixin:
             self._daemon_dot(self.t["daemon_unknown"], grey)
             return
         if payload.get("running"):
+            waiting = getattr(self, "_server_state", "") == "unreachable"
             self._daemon_dot(
-                self.t["daemon_running_short"], green,
+                self.t["daemon_waiting_server" if waiting else "daemon_running_short"],
+                orange if waiting else green,
                 self.t["daemon_running"].format(pid=payload.get("pid")),
             )
             if self._daemon_was_running is False:
@@ -93,24 +95,25 @@ class DaemonControlMixin:
         cfg = self.config_path
         if not cfg:
             return
-        self._set_status(self.t["daemon_restart"])
+        self._set_idle(self.t["daemon_restart"])
         self.worker.submit(
-            lambda: actions.daemon_signal_reload(cfg), lambda *_a: None
+            lambda: actions.daemon_signal_reload(cfg),
+            lambda *_a: self._set_idle(self.t["ready"]),
         )
 
     def _ensure_daemon(self) -> None:
         """daemon이 떠 있지 않으면 재시작한다(쿨다운으로 재시작 폭주 방지).
 
         시작 후 heartbeat가 기록되기까지 시간이 필요하므로, 한 번 시작하면
-        쿨다운 동안에는 추가 재시작을 시도하지 않는다.
+        쿨다운 동안에는 추가 재시작을 시도하지 않는다. 등록이나 키가 없으면 시작하지
+        않는다(daemon은 곧바로 끝나고 재시작만 되풀이된다).
         """
-        if not self.config_path:
+        if not self._ready():
             return
         now = time.time()
         if now < self._daemon_restart_until:
             return  # 직전 시작이 진행/안정화 중
         self._daemon_restart_until = now + _DAEMON_RESTART_COOLDOWN
-        self._set_status(self.t["daemon_starting"])
         self._daemon_start()
 
     def _daemon_start(self) -> None:
@@ -122,5 +125,5 @@ class DaemonControlMixin:
             lambda _pid: self.worker.submit(
                 lambda: actions.daemon_status(cfg), self._on_daemon
             ),
-            self.t["daemon_start_busy"],
+            self.t["daemon_starting"], quiet=True,
         )

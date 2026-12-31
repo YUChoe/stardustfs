@@ -6,8 +6,11 @@ GUI가 여러 개 뜨면 같은 스토리지를 다투고 각자 daemon을 감�
 
 from __future__ import annotations
 
+import json
 import os
 import time
+
+import pytest
 
 from stardustlib import daemon, single_instance
 from stardustlib.single_instance import (
@@ -132,6 +135,25 @@ def test_gui_lock_path_is_user_scoped(tmp_path, monkeypatch):
     path = gui_lock_path()
     assert path.endswith("gui.lock.json")
     assert os.path.isdir(os.path.dirname(path))
+
+
+def test_lock_of_a_dead_process_is_taken_over_at_once(tmp_path):
+    """비정상 종료 직후(heartbeat가 신선해도) 다시 실행하면 바로 뜬다."""
+    import subprocess
+    import sys
+    import time
+
+    if sys.platform != "win32":
+        pytest.skip("Windows 전용 판정")
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait()
+    path = str(tmp_path / "gui.lock.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"pid": child.pid, "started_at": time.time(),
+                   "heartbeat_at": time.time()}, f)
+    lock = InstanceLock(path)
+    assert lock.acquire() is True
+    lock.release()
 
 
 def test_run_gui_refuses_second_instance(tmp_path, monkeypatch):

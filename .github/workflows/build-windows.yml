@@ -10,6 +10,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v4
@@ -25,39 +26,50 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller==6.11.1
 
-      - name: Build directory bundle (onedir)
+      - name: Build single executable (onefile)
         # 한 줄 명령(PowerShell 기본 셸 — CMD '^' 연결 문자 사용 불가).
-        # --onedir: onefile 대신 실행파일 + 라이브러리를 같은 디렉토리(dist/stardustfs/,
-        #   PyInstaller 6.x는 _internal/에 라이브러리 동봉)에 풀어 둔다.
+        # --onefile: 설치 없이 실행하는 exe 하나. 실행할 때 임시 폴더에 풀리므로, GUI가
+        #   띄우는 daemon은 PYINSTALLER_RESET_ENVIRONMENT=1로 자기 폴더를 따로 푼다
+        #   (stardustlib/gui/act_daemon.py).
         # --collect-submodules로 함수-지역 import되는 stardustlib 서브모듈을 모두 포함.
         # PIL.ImageTk는 지연 import(브랜드 창 아이콘)라 정적 분석이 놓칠 수 있어 명시.
         # --icon: 실행파일 아이콘을 브랜드 마크(.ico)로 지정.
         # --noconsole: 더블클릭 시 콘솔 창 없이 GUI만 뜬다. 터미널에서 인자와 함께 실행하면
         #   stardustlib/console_attach.py 가 부모 콘솔에 연결해 CLI 출력을 보여 준다.
-        run: pyinstaller --onedir --noconsole --name stardustfs --clean --icon stardustlib/gui/assets/icon.ico --collect-submodules stardustlib --collect-data sv_ttk --hidden-import=aiohttp --hidden-import=PIL.ImageTk stardustfs.py
+        run: pyinstaller --onefile --noconsole --name StardustFS --clean --icon stardustlib/gui/assets/icon.ico --collect-submodules stardustlib --collect-data sv_ttk --hidden-import=aiohttp --hidden-import=PIL.ImageTk stardustfs.py
 
       - name: Verify executable
+        # 창 없는 exe는 시작 중 예외가 나면 오류 대화상자를 띄우고 멈춘다.
+        timeout-minutes: 5
         # GUI 서브시스템(--noconsole) exe는 PowerShell이 종료를 기다리지 않는다. 출력을
         # 파이프로 받으면 종료까지 기다리므로 종료 코드와 --help 본문을 함께 확인한다.
         run: |
-          $out = & dist\stardustfs\stardustfs.exe --help 2>&1 | Out-String
+          $out = & dist\StardustFS.exe --help 2>&1 | Out-String
           Write-Host $out
           if ($LASTEXITCODE -ne 0) { throw "--help 종료 코드: $LASTEXITCODE" }
-          if ($out -notmatch "enroll") { throw "--help 출력이 비었거나 enroll 이 없습니다" }
-
-      - name: Package as zip
-        # dist/stardustfs 디렉토리를 통째로 압축 → 압축 해제 시 stardustfs/ 폴더가 생긴다.
-        run: Compress-Archive -Path dist\stardustfs -DestinationPath dist\stardustfs-windows-x64.zip -Force
+          $commands = if ($out -match '\{([a-z,-]+)\}') { $Matches[1] -split ',' }
+          foreach ($name in "daemon", "gui", "enroll", "key", "metadata") {
+            if ($commands -notcontains $name) { throw "--help 에 $name 명령이 없습니다" }
+          }
+          # tkinter, sv_ttk, 트레이가 빠지면 여기서 실패한다(실제 창과 트레이를 띄운다).
+          $out = & dist\StardustFS.exe gui --self-test 2>&1 | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0 -or $out -notmatch 'GUI self-test: OK') {
+            throw "GUI 점검 실패 (종료 코드 $LASTEXITCODE)"
+          }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: stardustfs-windows-x64
-          path: dist/stardustfs-windows-x64.zip
+          name: StardustFS
+          path: dist/StardustFS.exe
           retention-days: 30
 
       - name: Create Release (on tag)
+        # 웹의 다운로드 링크가 releases/latest/download/StardustFS.exe 로 고정돼 있다.
+        # 자산 이름에 버전을 넣거나 이름을 바꾸지 않는다.
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/stardustfs-windows-x64.zip
+          files: dist/StardustFS.exe
+          fail_on_unmatched_files: true

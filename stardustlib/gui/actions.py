@@ -4,7 +4,8 @@
 `from stardustlib.gui import actions` 후 `actions.browse(...)` 형태로 호출한다.
 
 - act_core: 세션 개방/캐시, 온라인 실행 래퍼, 목록 조회
-- act_auth: 기기 등록/해제, 키 복원, 상태
+- act_auth: 등록 해제, 등록 상태
+- act_setup: 기기 연결(등록 코드), 암호화 키 설정·암호 변경
 - act_storage: 설정 생성, 스토리지 소스 추가/포맷/분리
 - act_inventory: 디바이스·소스 인벤토리
 - act_replication: 백업/복구/heal, 진행 조회
@@ -20,10 +21,8 @@ from __future__ import annotations
 from stardustlib.gui.act_auth import (
     account_label,
     client_problems,
-    enroll,
     is_logged_in,
     logout,
-    restore_key,
 )
 from stardustlib.gui.act_core import (
     RemotePathExists,
@@ -54,6 +53,16 @@ from stardustlib.gui.act_replication import (
     replication_progress,
     restore_paths,
 )
+from stardustlib.gui.act_setup import (
+    change_password,
+    connect_new,
+    create_key,
+    default_base_dir,
+    enroll_code,
+    key_status,
+    restore_key,
+    setup_state,
+)
 from stardustlib.gui.act_storage import (
     add_source,
     create_config,
@@ -72,21 +81,26 @@ __all__ = [
     "announce_paths",
     "backup_paths",
     "browse",
+    "change_password",
     "client_problems",
+    "connect_new",
     "copy",
     "create_config",
+    "create_key",
     "create_storage_image",
     "daemon_signal_reload",
     "daemon_signal_stop",
     "daemon_start",
     "daemon_status",
+    "default_base_dir",
     "delete_storage_image",
     "detach_source",
-    "enroll",
+    "enroll_code",
     "get_file",
     "heal_paths",
     "invalidate",
     "is_logged_in",
+    "key_status",
     "list_sources",
     "logout",
     "metadata_mtime",
@@ -99,6 +113,7 @@ __all__ = [
     "replication_progress",
     "restore_key",
     "restore_paths",
+    "setup_state",
     "storage_and_devices",
     "storage_initializing",
     "storage_overview",

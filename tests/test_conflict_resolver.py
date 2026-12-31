@@ -2,9 +2,11 @@
 
 import os
 import tempfile
+from datetime import datetime
 
 import pytest
 
+from stardustlib import conflict_resolver
 from stardustlib.conflict_resolver import ConflictResolver
 from stardustlib.metadata_store import MetadataStore
 
@@ -27,8 +29,17 @@ def metadata_store():
 
 
 @pytest.fixture
-def resolver(metadata_store):
-    """테스트용 ConflictResolver 인스턴스를 생성한다."""
+def resolver(metadata_store, monkeypatch):
+    """테스트용 ConflictResolver 인스턴스를 생성한다.
+
+    충돌 이름에는 초 단위 시각이 들어간다. 순번은 같은 초에만 붙으므로 시각을 고정한다.
+    """
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 1, 2, 3, 4, 5, tzinfo=tz)
+
+    monkeypatch.setattr(conflict_resolver, "datetime", FixedDatetime)
     return ConflictResolver(metadata_store, device_name="my-desktop")
 
 

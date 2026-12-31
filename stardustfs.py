@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import sys
+import traceback
 
 # 개발/디버그 환경에서 .env 파일 자동 로드
 try:
@@ -69,7 +70,11 @@ def main() -> None:
         "action", nargs="?", choices=["start", "status", "stop"],
         default="start", help="동작 (기본 start)",
     )
-    subparsers.add_parser("gui", parents=[common], help="데스크톱 GUI")
+    gui = subparsers.add_parser("gui", parents=[common], help="데스크톱 GUI")
+    gui.add_argument("--background", action="store_true",
+                     help="창 없이 트레이에서 시작(자동 시작용)")
+    gui.add_argument("--self-test", action="store_true",
+                     help="창·테마·트레이를 띄워 보고 끝낸다(배포본 점검용)")
     add_subcommands(subparsers, common)
 
     args = parser.parse_args()
@@ -78,13 +83,23 @@ def main() -> None:
 
     # 단발 CLI 명령
     if is_cli_command(args.command):
-        sys.exit(run_cli(args))
+        try:
+            code = run_cli(args)
+        except Exception:  # noqa: BLE001 — 창 없는 exe는 오류 대화상자를 띄우고 멈춘다
+            traceback.print_exc()
+            code = 1
+        sys.exit(code)
 
     # 데스크톱 GUI (config 미지정 시 GUI에서 선택)
+    if args.command == "gui" and args.self_test:
+        from stardustlib.gui.self_test import run_self_test
+
+        sys.exit(run_self_test())
     if args.command == "gui":
         from stardustlib.gui.app import run_gui
 
-        sys.exit(run_gui(getattr(args, "config", None)))
+        sys.exit(run_gui(getattr(args, "config", None),
+                         background=args.background))
 
     # 인자 없이 실행(예: exe 더블클릭) → GUI를 연다(설정은 GUI에서 선택).
     if args.command is None and not args.config:
@@ -228,7 +243,11 @@ async def startup_v2(config: dict, config_path: str) -> None:
     """
     from stardustlib import client_state
     from stardustlib.config_loader import ConfigLoader
-    from stardustlib.exceptions import AuthenticationError, KeyMismatchError
+    from stardustlib.exceptions import (
+        AuthenticationError,
+        CoreInitError,
+        KeyMismatchError,
+    )
 
     logger = logging.getLogger(__name__)
 
@@ -253,8 +272,8 @@ async def startup_v2(config: dict, config_path: str) -> None:
             storage_pool, metadata_store, encryption_engine, db_key = (
                 _build_core(config)
             )
-        except SystemExit:
-            raise
+        except CoreInitError:
+            sys.exit(1)  # 사유는 _build_core 가 이미 남겼다
         except Exception as e:
             logger.error("로컬 스토리지 초기화 실패: %s", e)
             sys.exit(1)
@@ -320,8 +339,8 @@ async def startup_v2(config: dict, config_path: str) -> None:
         storage_pool, metadata_store, encryption_engine, db_key = (
             _build_core(config)
         )
-    except SystemExit:
-        raise
+    except CoreInitError:
+        sys.exit(1)  # 사유는 _build_core 가 이미 남겼다
     except Exception as e:
         logger.error("로컬 스토리지 초기화 실패: %s", e)
         sys.exit(1)
@@ -365,9 +384,11 @@ async def startup_v2(config: dict, config_path: str) -> None:
                 ),
             )
 
+        recovered = asyncio.Event()
         recovery_mgr = OnlineRecoveryManager(
             auth_client, device_mgr, sync_client, p2p_server,
             check_interval=60,
+            on_recovered=recovered.set,
         )
         await recovery_mgr.start()
 
@@ -382,7 +403,11 @@ async def startup_v2(config: dict, config_path: str) -> None:
             metadata_store.close()
 
         from stardustlib import daemon
-        await daemon.serve(config["metadata_db"], _cleanup)
+        if await daemon.serve(config["metadata_db"], _cleanup, finished=recovered):
+            # 복구 매니저는 동기화까지만 켠다. 다른 기기 마운트·백업·전송 채널까지 갖춘
+            # 온라인 구성으로 다시 시작한다(부팅 직후 네트워크보다 먼저 뜬 경우 등).
+            logger.info("서버 연결 복구 — 온라인 모드로 다시 시작합니다")
+            await startup_v2(config, config_path)
         return
 
     # (5) 디바이스 확인 — 등록은 enroll 로 끝났다. device_id 는 자격증명에서 읽는다.
@@ -472,7 +497,7 @@ async def startup_v2(config: dict, config_path: str) -> None:
             )
 
     # (5-b) remote 소스 마운트 (인증 완료 후) — 같은 유저의 다른 디바이스 스토리지 접근
-    _mount_remote_sources(
+    remote_mounter = _mount_remote_sources(
         config, storage_pool, auth_client, server_url,
         my_devices=my_devices, self_device_id=device_mgr.device_id,
     )
@@ -569,19 +594,17 @@ async def startup_v2(config: dict, config_path: str) -> None:
                     rv_host, rv_port, holepunch_service.reflexive,
                 )
                 # 마운트된 원격 소스가 직접 TCP 실패 시 홀펀칭 UDP를 쓰도록 주입.
-                for _src in storage_pool.sources:
-                    if getattr(_src, "is_remote", False) and hasattr(
-                        _src, "set_udp_transport"
-                    ):
-                        _src.set_udp_transport(
-                            lambda did, op, pl:
-                            holepunch_service.send_op(did, op, pl)
-                        )
+                remote_mounter.set_udp_transport(
+                    lambda did, op, pl: holepunch_service.send_op(did, op, pl)
+                )
         except Exception as e:  # noqa: BLE001 — 비치명, 릴레이로 fallback
             logger.warning("홀펀칭 서비스 시작 실패(릴레이 fallback): %s", e)
             holepunch_service = None
 
     await device_mgr.start_heartbeat()
+    # daemon이 도는 중에 등록된 기기도 재시작 없이 마운트한다.
+    mount_task = asyncio.create_task(
+        remote_mounter.run(device_mgr.list_devices))
     # 소스 인벤토리 주기 재신고(리모트 GUI 용량/사용량 최신화). 시작 1회 신고 외에
     # 용량 변동을 반영한다. device_id 없으면 no-op.
     if device_mgr.device_id:
@@ -679,6 +702,11 @@ async def startup_v2(config: dict, config_path: str) -> None:
             p2p_server.set_backup_announcer(_announce_from_peer)
         # 축출 파일 읽기 시 복제 홀더에서 복구해 로컬 재구체화하는 콜백 주입.
         storage_pool._recover_fn = repl_mgr.recover
+        # 청크 보관 기기에 닿지 못할 때 복제 홀더의 카피로 읽는다.
+        storage_pool.replica_fetch_fn = repl_mgr.fetch_chunk
+        # 이 기기가 맡아 둔 복제본이 있으면 다른 기기에 묻지 않고 바로 읽는다.
+        repl_mgr.hosted_store = parity_store
+        storage_pool.hosted_fetch_fn = repl_mgr.fetch_hosted_chunk
         # 홀더 전송을 직접 TCP→직접 UDP(홀펀칭)→릴레이 순으로. 같은 IO 루프에서 await.
         if holepunch_service is not None:
             repl_mgr.set_udp_transport(
@@ -716,10 +744,12 @@ async def startup_v2(config: dict, config_path: str) -> None:
                 await control_server.stop()
             except Exception as e:  # noqa: BLE001
                 logger.debug("제어 채널 종료 중 예외: %s", e)
-        if evict_task is not None:
-            evict_task.cancel()
+        for task in (mount_task, evict_task):
+            if task is None:
+                continue
+            task.cancel()
             try:
-                await evict_task
+                await task
             except asyncio.CancelledError:
                 pass
         if repl_scheduler is not None:
@@ -764,7 +794,7 @@ async def startup_v2(config: dict, config_path: str) -> None:
 def _mount_remote_sources(
     config: dict, storage_pool, auth_client, server_url: str,
     my_devices: list | None = None, self_device_id: str | None = None,
-) -> None:
+):
     """remote 소스를 RemoteSource로 생성해 스토리지 풀에 마운트한다.
 
     두 종류를 마운트한다:
@@ -773,50 +803,17 @@ def _mount_remote_sources(
        (my_devices에서) 자동으로 remote 소스로 마운트한다. source_id는
        "remote-<device_id>" 규칙. config에 이미 명시된 device_id는 건너뛴다.
 
-    인증 완료 후 호출한다. RemoteSource.initialize()는 routing으로 대상 주소를
-    조회하며, 실패 시 비활성(오프라인 placeholder)으로 남는다. 개별 실패는
-    전체를 막지 않는다.
+    인증 완료 후 호출한다. daemon은 돌려받은 RemoteMounter로 나중에 등록된 기기도 이어서
+    마운트한다. 개별 실패는 전체를 막지 않는다.
     """
-    from stardustlib.remote_source import RemoteSource
+    from stardustlib.remote_mounts import RemoteMounter
 
-    logger = logging.getLogger(__name__)
-    mounted_device_ids: set[str] = set()
-
-    def _mount(source_id: str, device_id: str) -> None:
-        try:
-            source = RemoteSource(source_id, device_id, auth_client, server_url)
-            source.initialize()
-            storage_pool.add_source(source)
-            # device_id로도 등록 → read_file의 크로스 디바이스 라우팅에 사용
-            storage_pool.register_remote_device(device_id, source)
-            mounted_device_ids.add(device_id)
-            status = "활성" if source.is_active else "비활성(오프라인)"
-            logger.info(
-                "RemoteSource 마운트: id=%s device=%s (%s)",
-                source_id, device_id, status,
-            )
-        except Exception as e:
-            logger.warning("RemoteSource 마운트 실패 id=%s: %s", source_id, e)
-
-    # 1) 설정에 명시된 remote 소스
-    for cfg in config.get("sources", []):  # type: ignore[attr-defined]
-        if cfg.get("type") != "remote":
-            continue
-        _mount(cfg["id"], cfg["device_id"])
-
-    # 2) 자동 발견: 내 다른 디바이스를 remote 소스로 자동 마운트
-    p2p_config = config.get("p2p", {})  # type: ignore[attr-defined]
-    auto_mount = p2p_config.get("auto_mount_devices", True)
-    if auto_mount and my_devices:
-        for dev in my_devices:
-            dev_id = dev.get("id")
-            if not dev_id:
-                continue
-            if dev_id == self_device_id:
-                continue  # 자기 자신 제외
-            if dev_id in mounted_device_ids:
-                continue  # 설정에 이미 명시된 디바이스 중복 방지
-            _mount(f"remote-{dev_id}", dev_id)
+    mounter = RemoteMounter(
+        config, storage_pool, auth_client, server_url, self_device_id)
+    mounter.mount_configured()
+    mounter.mount_devices(my_devices)
+    storage_pool.mount_fn = mounter.resolve
+    return mounter
 
 
 def _eviction_safe(repl_mgr, virtual_path: str) -> bool:
@@ -900,14 +897,19 @@ def _build_core(config: dict, *, read_only: bool = False) -> tuple:
 
     Returns:
         (storage_pool, metadata_store, encryption_engine, db_key) 튜플.
-        실패 시 sys.exit(1) 호출.
-    """
-    from cryptography.hazmat.primitives import hashes
-    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+    Raises:
+        CoreInitError: 키·소스·메타데이터 초기화 실패(사유는 ERROR 로그로도 남긴다).
+            프로세스 종료 여부는 호출한 진입점(daemon/CLI)이 정한다.
+    """
     from stardustlib.config_loader import ConfigLoader
     from stardustlib.encryption_engine import EncryptionEngine
-    from stardustlib.exceptions import InvalidKeyError, KeyNotFoundError
+    from stardustlib.exceptions import (
+        CoreInitError,
+        InvalidKeyError,
+        KeyNotFoundError,
+    )
+    from stardustlib.key_check import derive_metadata_key
     from stardustlib.storage_pool import StoragePool
     from stardustlib.metadata_store import MetadataStore
     from stardustlib.storage_source import (
@@ -958,13 +960,7 @@ def _build_core(config: dict, *, read_only: bool = False) -> tuple:
     metadata_store: MetadataStore | None = None
     if key is not None and len(key) == 32:
         try:
-            hkdf = HKDF(
-                algorithm=hashes.SHA256(),
-                length=32,
-                salt=b"stardustfs-metadata-db",
-                info=b"db-encryption-key",
-            )
-            db_key = hkdf.derive(key)
+            db_key = derive_metadata_key(key)
             metadata_store = MetadataStore(config["metadata_db"], db_key)
             metadata_store.initialize()
         except Exception as e:
@@ -973,16 +969,22 @@ def _build_core(config: dict, *, read_only: bool = False) -> tuple:
     if errors:
         for err in errors:
             logger.error(err)
-        sys.exit(1)
+        if metadata_store is not None:
+            metadata_store.close()
+        raise CoreInitError("; ".join(errors))
 
     # 컴포넌트 조립
     assert key is not None
+    assert metadata_store is not None
     encryption_engine = EncryptionEngine(key)
 
     # 로컬 소스만 생성 (remote 제외)
-    sources = _build_local_sources(config, read_only=read_only)
+    try:
+        sources = _build_local_sources(config, read_only=read_only)
+    except BaseException:
+        metadata_store.close()
+        raise
 
-    assert metadata_store is not None
     storage_pool = StoragePool(sources, metadata_store, encryption_engine)
 
     logger.info("로컬 스토리지 초기화 완료")

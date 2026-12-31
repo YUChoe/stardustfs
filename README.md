@@ -27,7 +27,7 @@
 ```
 stardustfs.py enroll  --config <cfg> --code XXXX-XXXX [--server URL]   # 웹에서 받은 등록 코드
 stardustfs.py logout  --config <cfg>
-stardustfs.py key restore [--replace] | rewrap | upgrade-backup       # 마스터키 백업 관리
+stardustfs.py key restore [--replace] | backup | rewrap | upgrade-backup  # 마스터키 백업 관리
 stardustfs.py metadata versions | restore --version N                 # 메타데이터 버전 조회/복원
 stardustfs.py ls      [경로]          # 가상 경로 목록
 stardustfs.py df                       # 총/가용 용량
@@ -56,19 +56,27 @@ python stardustfs.py gui [--config <cfg>]
 ```
 
 Tkinter 기반 파일 탐색기(목록/업로드/다운로드/폴더/삭제/이동/복사 + 스토리지·디바이스
-관리 + 백업/복구 + daemon 상태·제어 + 로그인/로그아웃). 데스크톱 세션이 필요하다.
-`--config` 미지정 시 GUI에서 설정 파일을 고르거나 새로 만든다(`파일 → 새 설정...`).
+관리 + 백업/복구 + 기기 연결·암호화 암호 + 자동 시작). 데스크톱 세션이 필요하다.
+`--config` 미지정 시 직전에 쓰던 설정을 열고, 없으면 등록 코드를 입력하는 연결 창을 연다.
+`gui --background`는 창 없이 트레이에서 시작한다(자동 시작이 쓰는 인자).
 테마는 `sv-ttk`, 트레이는 `pystray`/`Pillow`가 있으면 쓰고 없으면 폴백한다.
 인자 없이 실행(exe 더블클릭)하면 콘솔 창 없이 GUI만 열린다. 터미널(cmd/PowerShell)에서
-`stardustfs.exe --help`, `stardustfs.exe --config <cfg> ls /`처럼 인자와 함께 실행하면
+`StardustFS.exe --help`, `StardustFS.exe --config <cfg> ls /`처럼 인자와 함께 실행하면
 같은 터미널에 CLI 출력이 나온다. GUI 서브시스템 exe라 cmd/PowerShell이 종료를 기다리지
-않으므로, 종료 코드가 필요하면 `start /wait stardustfs.exe ...`(cmd) 또는
+않으므로, 종료 코드가 필요하면 `start /wait StardustFS.exe ...`(cmd) 또는
 `Start-Process -Wait -PassThru`(PowerShell)를 쓴다.
 
 ## 설치
 
-- Windows 배포본: GitHub Releases의 `stardustfs-windows-x64.zip`(PyInstaller onedir).
-  압축을 풀고 `stardustfs.exe` 실행. Python 설치가 필요 없다.
+- Windows 배포본:
+  [StardustFS.exe](https://github.com/YUChoe/stardustfs/releases/latest/download/StardustFS.exe)
+  하나를 받아 원하는 폴더에 두고 실행한다. 설치 과정과 Python 설치가 필요 없다.
+  - exe는 코드 서명되어 있지 않다. 인터넷에서 받은 파일을 처음 실행하면 Windows SmartScreen이
+    실행을 막고 경고할 수 있다. 위 주소에서 받은 파일인지 확인한 뒤 실행을 허용한다. 화면
+    문구와 허용 방법은 Windows 버전과 회사 정책에 따라 다르며, 정책으로 막힌 PC에서는
+    관리자의 허용이 필요하다.
+  - 옮기거나 지우기 전에 트레이 메뉴의 `종료`로 끝낸다. 옮긴 뒤 한 번 실행하면 자동 시작
+    경로가 새 위치로 바뀐다. 지우기 전에는 `파일 → Windows 시작 시 실행`을 끈다.
 - 소스 실행: 아래 개발 섹션 참조.
 
 새 PC를 같은 계정에 추가하는 절차는

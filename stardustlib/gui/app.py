@@ -8,7 +8,8 @@
 - panel_mgmt: 하단 스토리지·디바이스 패널
 - statusbar: 하단 상태바, 진행 표시, 메타데이터 폴링
 - daemon_control: daemon 감독
-- session: 설정 진입과 로그인
+- session / account_ops: 기기 연결과 암호화 암호, 연결 해제, 자동 시작
+- window_ops: 창 표시, 단일 인스턴스, 트레이, 종료
 
 i18n(ko/en), 시스템 트레이 최소화(선택 의존 pystray) 지원. 창 닫기(X)는 트레이로
 숨기고, 트레이 '종료'로만 실제 종료한다.
@@ -20,17 +21,19 @@ from __future__ import annotations
 
 import logging
 import os
-import threading
 import tkinter as tk
 from tkinter import ttk
 
-from stardustlib.gui import i18n, prefs, theme, tray
+from stardustlib import autostart
+from stardustlib.gui import actions, errors, i18n, prefs, theme
+from stardustlib.gui.account_ops import AccountOpsMixin
 from stardustlib.gui.daemon_control import DaemonControlMixin
 from stardustlib.gui.file_ops import FileOpsMixin
 from stardustlib.gui.panel_files import FilesPanelMixin
 from stardustlib.gui.panel_mgmt import MgmtPanelMixin
 from stardustlib.gui.session import SessionMixin
 from stardustlib.gui.statusbar import StatusBarMixin
+from stardustlib.gui.window_ops import WindowOpsMixin
 from stardustlib.gui.window_theme import WindowThemeMixin
 from stardustlib.gui.worker import Worker
 
@@ -58,12 +61,15 @@ class StardustApp(
     StatusBarMixin,
     DaemonControlMixin,
     SessionMixin,
+    AccountOpsMixin,
+    WindowOpsMixin,
     WindowThemeMixin,
 ):
     """메인 윈도우."""
 
     def __init__(
-        self, root: tk.Tk, config_path: str | None, instance_lock=None
+        self, root: tk.Tk, config_path: str | None, instance_lock=None,
+        background: bool = False,
     ) -> None:
         self.root = root
         self.config_path = config_path
@@ -87,6 +93,8 @@ class StardustApp(
         # 상태바에 복제 진행을 표시 중인지(끝나면 기본 문구로 되돌리기 위함).
         self._showing_progress = False
         self._last_meta_mtime = 0.0
+        self._result_shown = False  # 결과 문구를 백그라운드 갱신이 덮지 않게 한다
+        self._server_state = ""  # 마지막으로 본 서버 연결 상태(actions 인벤토리)
         # 표시 설정은 사용자 단위로 저장한다. 없으면 언어는 로케일 추정,
         # 테마는 디자인 시스템 기본(Primer 다크).
         self.lang = prefs.lang(i18n.detect_lang())
@@ -117,7 +125,10 @@ class StardustApp(
         self.root.after(150, self._apply_titlebar)  # 매핑 후 제목표시줄 색 재적용
         # 터미널에서 실행 시 창이 터미널 뒤(비-포그라운드)에 열려 "안 보임"으로
         # 오인되는 것을 막는다. 매핑 후 한 번 앞으로 끌어올린다(항상 위는 아님).
-        self.root.after(180, self._bring_to_front)
+        if background and self.tray_icon is not None and self._ready():
+            self.root.withdraw()  # 자동 시작: 창 없이 트레이에서 시작
+        else:
+            self.root.after(180, self._bring_to_front)
         self.root.after(200, self._refresh_daemon)
         self.root.after(250, self._mgmt_poll)  # 하단 스토리지·디바이스 패널 갱신 루프
         self.root.after(3000, self._poll_meta)
@@ -128,56 +139,7 @@ class StardustApp(
         else:
             self._set_status(self.t["select_config_hint"])
 
-    # --- 창 표시 / 단일 인스턴스 ---
-
-    def _instance_poll(self) -> None:
-        """단일 인스턴스 heartbeat 갱신 + 두 번째 실행의 포커스 요청 처리.
-
-        갱신이 멈추면(창이 얼어붙으면) 락이 stale이 되어 새 인스턴스가 뜬다 —
-        응답하지 않는 창을 붙들고 사용자를 막지 않기 위한 의도된 동작이다.
-        """
-        from stardustlib.single_instance import (
-            BEAT_INTERVAL_SECONDS,
-            consume_focus_request,
-        )
-
-        lock = self._instance_lock
-        if lock is None:
-            return
-        lock.beat()
-        if consume_focus_request(lock.path):
-            logger.info("두 번째 실행 요청 — 기존 창을 앞으로 올립니다")
-            self._show_window()
-        self.root.after(int(BEAT_INTERVAL_SECONDS * 1000), self._instance_poll)
-
-    def _show_window(self) -> None:
-        """트레이로 숨었거나 최소화된 창을 다시 보여주고 앞으로 올린다."""
-        try:
-            self.root.deiconify()
-        except Exception:  # noqa: BLE001 — 이미 표시 중이면 무시
-            pass
-        self._bring_to_front()
-
-    def _bring_to_front(self) -> None:
-        """시작 시 창을 화면 앞으로 올려 포커스한다(일시적 topmost 후 해제)."""
-        try:
-            self.root.deiconify()
-            self.root.update_idletasks()
-            self.root.lift()
-            self.root.attributes("-topmost", True)
-            self.root.after(300, lambda: self.root.attributes("-topmost", False))
-            self.root.focus_force()
-            # 진단: 창이 안 보인다는 신고 시 위치/화면을 로그로 확인한다.
-            logger.info(
-                "GUI 창 표시: geometry=%s screen=%dx%d state=%s",
-                self.root.winfo_geometry(),
-                self.root.winfo_screenwidth(), self.root.winfo_screenheight(),
-                self.root.state(),
-            )
-        except Exception as e:  # noqa: BLE001 — 플랫폼별 실패는 무시
-            logger.warning("창 포그라운드 실패: %s", e)
-
-    # --- 메뉴 / 트레이 ---
+    # --- 메뉴 ---
 
     def _build_menu(self) -> None:
         """ttk Menubutton 기반 메뉴바를 만든다.
@@ -208,8 +170,16 @@ class StardustApp(
         file_menu = _dropdown([
             (t["new_config"], self._new_config),
             (t["choose_config"], self._choose_config),
-            (t["restore_key"], self._restore_key),
+            (t["restore_key"], self._open_key_menu),
+            (t["change_pw"], self._change_password),
         ])
+        if autostart.supported():
+            file_menu.add_separator()
+            self._autostart_var = tk.BooleanVar(
+                self.root, value=autostart.is_enabled())
+            file_menu.add_checkbutton(
+                label=t["autostart"], variable=self._autostart_var,
+                command=lambda: self._set_autostart(self._autostart_var.get()))
         lang_menu = _dropdown([
             (t["lang_ko"], lambda: self._set_language("ko")),
             (t["lang_en"], lambda: self._set_language("en")),
@@ -228,60 +198,6 @@ class StardustApp(
                 bar, text=label, menu=menu, direction="below",
                 style="Toolbutton",
             ).pack(side="left", padx=(2, 0), pady=2)
-
-    def _setup_tray(self) -> None:
-        self.tray_icon = tray.build_icon(
-            self.t["app_title"],
-            lambda: self.t["tray_open"],
-            lambda: self.t["tray_quit"],
-            lambda: self.root.after(0, self._show_window),
-            lambda: self.root.after(0, self._quit),
-        )
-        if self.tray_icon is not None:
-            threading.Thread(
-                target=self.tray_icon.run, daemon=True, name="stardust-tray"
-            ).start()
-            # 창 닫기(X) → 트레이로 숨김(종료 아님)
-            self.root.protocol("WM_DELETE_WINDOW", self._hide_window)
-        else:
-            # 트레이 미사용(pystray/Pillow 미설치 등): 창 닫기 = 종료. 사유를 노출.
-            self.root.protocol("WM_DELETE_WINDOW", self._quit)
-            why = tray.reason()
-            logger.warning(
-                "시스템 트레이 비활성(%s). 창 닫기=종료. 트레이를 쓰려면 "
-                "pystray/Pillow 설치: pip install -r requirements.txt", why,
-            )
-            self.root.after(
-                600, lambda: self._set_status(self.t["tray_disabled_hint"])
-            )
-
-    def _hide_window(self) -> None:
-        """창 닫기(X) → 트레이로 숨김. 처음 한 번은 그 사실을 알린다.
-
-        X가 종료가 아니라는 것은 처음 보면 알 수 없다. 상태바 문구는 놓치기 쉬우므로
-        최초 1회만 배너로 알리고 그 뒤로는 조용히 숨는다.
-        """
-        self.root.withdraw()
-        self._set_status(self.t["tray_minimised"])
-        if not prefs.flag("tray_hint_shown"):
-            prefs.save(tray_hint_shown=True)
-            self._show_banner(self.t["tray_hint"], level="info")
-
-    def _quit(self) -> None:
-        # 종료 시 daemon도 정지(센티넬만 즉시 생성, 대기 없음 — daemon이 ~1초 내 종료).
-        if self.config_path:
-            try:
-                from stardustlib.gui import actions
-
-                actions.daemon_signal_stop(self.config_path)
-            except Exception:  # noqa: BLE001
-                pass
-        if self.tray_icon is not None:
-            try:
-                self.tray_icon.stop()
-            except Exception:  # noqa: BLE001
-                pass
-        self.root.destroy()
 
     # --- 제목 / 언어 ---
 
@@ -412,22 +328,30 @@ class StardustApp(
         self.worker.poll()
         self.root.after(80, self._tick)
 
-    def _submit(self, fn, on_ok=None, busy: str | None = None) -> None:
+    def _ready(self) -> bool:
+        """등록과 키가 모두 준비됐는지. 아니면 코어를 여는 작업을 시작하지 않는다."""
+        return actions.setup_state(self.config_path) == "ready"
+
+    def _submit(self, fn, on_ok=None, busy: str | None = None,
+                *, quiet: bool = False) -> None:
+        """작업을 워커에 넘긴다. quiet은 사용자가 시작하지 않은 작업으로, 직전 결과
+        문구를 덮지 않는다."""
         if not self.config_path:
             self._show_banner(self.t["need_config"], level="warning")
             return
-        self._set_status(busy or self.t["busy_browse"])
+        show = self._set_idle if quiet else self._set_status
+        show(busy or self.t["busy_browse"])
 
         def done(ok, payload):
             if ok:
-                self._set_status(self.t["ready"])
+                show(self.t["ready"])
                 if on_ok:
                     on_ok(payload)
             else:
                 # 실패는 모달 대신 배너로 알린다 — 실패가 이어질 때 확인 버튼만
                 # 반복해 누르게 만들지 않는다.
-                self._set_status(self.t["err_status"].format(msg=payload))
-                self._show_banner(str(payload))
+                self._set_status(self.t["ready"])
+                self._show_banner(errors.describe(payload, self.t))
 
         self.worker.submit(fn, done)
 
@@ -473,11 +397,19 @@ def _hide_console_if_frozen() -> None:
         pass
 
 
-def run_gui(config_path: str | None) -> int:
+def _initial_config(config_path: str | None) -> str | None:
+    """열 설정: 인자 → 직전에 쓴 것 → 기본 폴더에 있는 것(설정 기억이 사라진 경우)."""
+    if config_path or (config_path := prefs.last_config()):
+        return config_path
+    default = os.path.join(actions.default_base_dir(), "config.json")
+    return default if os.path.isfile(default) else None
+
+
+def run_gui(config_path: str | None, *, background: bool = False) -> int:
     """GUI를 실행한다 (블로킹). 이미 실행 중이면 그 창을 띄우고 1을 반환한다.
 
     GUI가 여러 개 뜨면 같은 스토리지를 다투고 각자 daemon을 감독하려 들어 서로의
-    판단을 무너뜨린다.
+    판단을 무너뜨린다. background(자동 시작)면 창을 띄우지 않고 트레이에서 시작한다.
     """
     from stardustlib.single_instance import InstanceLock, gui_lock_path, request_focus
 
@@ -485,17 +417,17 @@ def run_gui(config_path: str | None) -> int:
     if not lock.acquire():
         pid = lock.holder().get("pid")
         logger.info("StardustFS GUI가 이미 실행 중입니다 (pid=%s)", pid)
-        request_focus(lock.path)  # 먼저 뜬 창을 앞으로 끌어올린다
+        if not background:
+            request_focus(lock.path)  # 먼저 뜬 창을 앞으로 끌어올린다
         return 1
 
     _hide_console_if_frozen()
+    autostart.refresh()  # exe를 옮겼으면 자동 시작 경로를 맞춘다
     root = tk.Tk()
     try:
-        # 인자 없이 더블클릭해도 직전 설정을 이어 쓴다. 없으면 첫 실행 안내를 연다.
-        config_path = config_path or prefs.last_config()
-        app = StardustApp(root, config_path, instance_lock=lock)
-        if not config_path:
-            root.after(400, app.first_run_guide)
+        app = StardustApp(root, _initial_config(config_path), instance_lock=lock,
+                          background=background)
+        root.after(400, app.resume_setup)  # 연결이 덜 끝났으면 이어서 진행
         root.mainloop()
     finally:
         lock.release()

@@ -46,6 +46,29 @@ def gui_lock_path() -> str:
     return os.path.join(user_state_dir(), "gui.lock.json")
 
 
+def _process_gone(pid) -> bool:
+    """pid의 프로세스가 확실히 없으면 True. 알 수 없으면 False(heartbeat로 판정한다).
+
+    비정상 종료나 빠른 재부팅 직후에는 heartbeat가 아직 신선해, 이 확인이 없으면
+    다시 실행해도 창 없이 끝난다.
+    """
+    if os.name != "nt" or not isinstance(pid, int) or pid <= 0:
+        return False
+    import ctypes
+
+    synchronize, invalid_parameter, wait_timeout = 0x00100000, 87, 0x102
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel32.OpenProcess(synchronize, False, pid)
+    if not handle:
+        return ctypes.get_last_error() == invalid_parameter  # 그런 pid가 없다
+    try:
+        return kernel32.WaitForSingleObject(
+            ctypes.c_void_p(handle), 0) != wait_timeout
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
 def _focus_path(lock_path: str) -> str:
     return lock_path + ".focus"
 
@@ -98,7 +121,8 @@ class InstanceLock:
         제어 파일을 쓸 수 없으면(권한/잠금) False다 — 자기 존재를 알릴 수 없으면
         다음 인스턴스가 중복으로 뜨는 것을 막을 수 없다.
         """
-        if read_control(self.path).get("running"):
+        holder = read_control(self.path)
+        if holder.get("running") and not _process_gone(holder.get("pid")):
             return False
         now = time.time()
         if not write_control(self.path, now, now):

@@ -23,6 +23,8 @@ import secrets
 import httpx
 from aiohttp import web
 
+from stardustlib.exceptions import HolderUnavailableError, InsufficientStorageError
+
 logger = logging.getLogger(__name__)
 
 _CTL_TIMEOUT = 600.0  # 초 — 대용량 전송 허용
@@ -70,10 +72,24 @@ def transfer_via_daemon(
     if resp.status_code == 200:
         return resp.json()
     # 데몬이 응답했으나 처리 실패(용량 부족 등) — 직접 수행해도 동일하므로 오류 전파.
-    raise OSError(
-        f"데몬 전송 실패 ({op}): HTTP {resp.status_code} "
-        f"{resp.json().get('error', '') if resp.headers.get('content-type','').startswith('application/json') else ''}"
-    )
+    is_json = resp.headers.get("content-type", "").startswith("application/json")
+    body = resp.json() if is_json else {}
+    message = f"데몬 전송 실패 ({op}): HTTP {resp.status_code} {body.get('error', '')}"
+    if body.get("code") == "holder_unavailable":
+        raise HolderUnavailableError(message, body.get("holder", ""))
+    if body.get("code") == "no_space":
+        raise InsufficientStorageError(message)
+    raise OSError(message)
+
+
+def _error_body(e: Exception) -> dict:
+    """위임자가 같은 예외로 되돌릴 수 있게 종류를 함께 담은 오류 응답."""
+    body = {"error": str(e)}
+    if isinstance(e, HolderUnavailableError):
+        body.update(code="holder_unavailable", holder=e.holder)
+    elif isinstance(e, InsufficientStorageError):
+        body["code"] = "no_space"
+    return body
 
 
 def announce_via_daemon(metadata_db: str, virtual_paths: list[str]) -> int | None:
@@ -244,7 +260,7 @@ class DaemonControlServer:
                 await self._sync.upload_metadata()
         except Exception as e:  # noqa: BLE001 — 결과를 위임자에게 전달
             logger.warning("데몬 put 실패 %s: %s", vpath, e)
-            return web.json_response({"error": str(e)}, status=500)
+            return web.json_response(_error_body(e), status=500)
         # 주기(기본 300초)를 기다리지 않고 즉시 백업하도록 알린다.
         self._announce(vpath)
         logger.info("데몬 put 완료: %s (%d bytes)", vpath, len(data))
@@ -334,6 +350,6 @@ class DaemonControlServer:
                 f.write(data)
         except Exception as e:  # noqa: BLE001
             logger.warning("데몬 get 실패 %s: %s", vpath, e)
-            return web.json_response({"error": str(e)}, status=500)
+            return web.json_response(_error_body(e), status=500)
         logger.info("데몬 get 완료: %s (%d bytes)", vpath, len(data))
         return web.json_response({"ok": True, "bytes": len(data)})

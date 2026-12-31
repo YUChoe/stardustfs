@@ -1,4 +1,4 @@
-"""보안 보완 CLI 명령: enroll, key (restore/rewrap/upgrade-backup), metadata (versions/restore).
+"""보안 보완 CLI 명령: enroll, key (restore/backup/rewrap/upgrade-backup), metadata (versions/restore).
 
 - 키 백업 암호는 매번 getpass 로 입력받아 메모리에서만 쓴다. 인자·환경변수·로그에 남기지 않는다.
 - 계정 이메일/비밀번호는 다루지 않는다(기기는 웹에서 받은 등록 코드로 등록한다).
@@ -21,9 +21,18 @@ from stardustlib.exceptions import (
     ServerUpdateRequiredError,
     SyncError,
 )
+from stardustlib.key_rebackup import rebackup_local_key
 
-_MIN_PASSWORD_LEN = 8
+_MIN_PASSWORD_LEN = key_setup.MIN_PASSWORD_LEN
 _NEW_PASSWORD_ATTEMPTS = 3
+
+
+_BACKUP_FIRST = (
+    "기기 등록은 완료되었습니다. 파일이 열리는 기존 PC에서 먼저 키를 백업하세요:\n"
+    "  앱: '파일 > 암호화 암호 변경...' 에서 현재 암호를 비우고 새 암호를 정합니다.\n"
+    "  CLI: stardustfs key backup\n"
+    "그다음 이 기기에서 'stardustfs key restore' 를 실행하세요."
+)
 
 
 class PromptCancelled(KeyBackupError):
@@ -95,6 +104,9 @@ async def cmd_enroll(args) -> int:
         _err(f"오류: 서버에 연결할 수 없거나 응답이 올바르지 않습니다: {e}")
         return 4
     echo(f"등록 완료: device_id={result.device_id}")
+    if result.key_error_code == "data_without_backup":
+        _err(f"오류: {result.key_error}\n{_BACKUP_FIRST}")
+        return 3
     if result.key_error:
         _err(
             f"오류: 키 설정 실패: {result.key_error}\n"
@@ -127,7 +139,7 @@ async def _authed_client(config: dict):
 
 
 async def cmd_key(args) -> int:
-    """key restore [--replace] | rewrap | upgrade-backup."""
+    """key restore [--replace] | backup | rewrap | upgrade-backup."""
     config = _load_config(args)
     key_file = config.get("key_file")
     if not key_file:
@@ -145,6 +157,9 @@ async def cmd_key(args) -> int:
             )
             client_state.set_state(config["metadata_db"], client_state.KEY, None)
             echo(f"키 복원: {result}. daemon을 다시 시작하세요.")
+        elif args.key_command == "backup":
+            info = await rebackup_local_key(auth, key_file, _ask_new_password())
+            echo(f"이 기기의 키를 백업했습니다 (version={info.version}).")
         elif args.key_command == "rewrap":
             info = await key_setup.rewrap_key(auth, prompts)
             echo(f"키 백업 암호를 변경했습니다 (version={info.version}).")

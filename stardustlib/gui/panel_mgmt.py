@@ -11,7 +11,7 @@ import logging
 import os
 from tkinter import messagebox, ttk
 
-from stardustlib.gui import actions, prefs
+from stardustlib.gui import actions, errors, prefs
 from stardustlib.gui.file_ops import storage_fields
 from stardustlib.gui.format import human_bytes
 from stardustlib.gui.widgets import tooltip
@@ -162,7 +162,10 @@ class MgmtPanelMixin:
 
     def _refresh_mgmt(self) -> None:
         """레지스트리 단일 원천으로 디바이스·소스 트리를 갱신한다(비로그인/오프라인은 강등)."""
-        if not self.config_path or not getattr(self, "mgmt_tree", None):
+        if not getattr(self, "mgmt_tree", None):
+            return
+        if not self._ready():  # 연결 전에는 읽을 저장 공간이 없다
+            self._populate_mgmt(True, {})
             return
         cfg = self.config_path
         self.worker.submit(
@@ -189,9 +192,14 @@ class MgmtPanelMixin:
         self._mgmt_meta.clear()
         self.mgmt_detach_btn.config(state="disabled")
         if not ok or not isinstance(data, dict):
+            # 빈 패널만 남기지 않고 사유를 그 자리에 적는다.
+            tv.insert("", "end", text=self.t["mgmt_failed"].format(
+                msg=errors.describe(data, self.t)))
             return
         # 디바이스 온라인/전체 요약을 같은 응답에서 계산한다(별도 GET /devices 없음).
-        # 서버 미도달(강등)일 때는 이 기기 로컬만 보이므로 카운트를 건드리지 않는다.
+        # 서버에 닿지 못하면 켜진 기기 수를 알 수 없으므로 그 사실을 대신 표시한다.
+        state = data.get("server", "")
+        self._show_server_state(state)
         if data.get("online"):
             devices = data.get("devices", [])
             self._show_device_summary({
@@ -200,10 +208,14 @@ class MgmtPanelMixin:
             })
         t = self.t
         for d in data.get("devices", []):
+            if d.get("id") and d.get("name"):
+                errors.device_names[d["id"]] = d["name"]
             name = d.get("name") or "?"
             if d.get("self"):
                 name = f"{name} ({t['this_device']})"
             dstatus = t["status_online"] if d.get("online") else t["status_offline"]
+            if state == "unreachable":
+                dstatus = t["status_no_server"]
             did = tv.insert("", "end", text=name, values=(dstatus, ""), open=True)
             self._mgmt_meta[did] = {"kind": "device", "self": bool(d.get("self"))}
             for s in d.get("sources", []):
@@ -232,7 +244,7 @@ class MgmtPanelMixin:
     def _mgmt_add_storage(self) -> None:
         """이 기기에 루프백 스토리지를 추가한다(add_source→포맷→데몬 리로드)."""
         t = self.t
-        if not self.config_path:
+        if not self._ready():
             self._show_banner(t["need_config"], level="warning")
             return
 
@@ -243,7 +255,7 @@ class MgmtPanelMixin:
                     cfg, "loopback", values["path"],
                     size=values["size_mb"] * 1024 * 1024)
             except Exception as e:  # noqa: BLE001 — 사유를 폼 안에 남긴다
-                dlg.error(str(e))
+                dlg.error(errors.describe(e, t))
                 return
             dlg.close()
             self._set_status(t["src_init_busy"])
@@ -255,7 +267,8 @@ class MgmtPanelMixin:
 
             def _fmt_done(ok, payload):
                 if not ok:
-                    self._show_banner(str(payload))
+                    self._set_status(self.t["ready"])
+                    self._show_banner(errors.describe(payload, self.t))
                     return
                 self._set_status(self.t["ready"])
                 self._reload_daemon()
@@ -286,10 +299,11 @@ class MgmtPanelMixin:
 
         def done(ok, report):
             if not ok:
-                self._show_banner(str(report))
+                self._set_status(t["ready"])
+                self._show_banner(errors.describe(report, t))
                 return
             if report.get("detached"):
-                self._set_status(t["src_detach_done"].format(
+                self._set_result(t["src_detach_done"].format(
                     moved=len(report.get("moved", []))))
                 self._reload_daemon()
                 img = report.get("image_path")
@@ -298,6 +312,7 @@ class MgmtPanelMixin:
                         lambda: actions.delete_storage_image(img),
                         lambda *_a: None)
             else:
+                self._set_status(t["ready"])
                 self._show_banner(
                     t["src_detach_blocked"].format(
                         unmoved=len(report.get("unmoved", []))),

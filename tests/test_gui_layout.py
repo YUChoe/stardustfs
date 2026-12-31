@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import pytest
 
+from stardustlib.gui import actions
+
 tk = pytest.importorskip("tkinter")
 
 # 고정 바가 제 역할을 하려면 최소한 이 높이는 있어야 한다(px).
@@ -147,6 +149,32 @@ def test_file_list_has_scrollbar(app):
     assert bars[0].winfo_ismapped()
 
 
+def test_background_refresh_keeps_the_selection(app):
+    """주기 갱신으로 목록을 다시 채워도 고른 파일이 풀리지 않는다."""
+    def rows(*names):
+        return [{"type": "file", "name": n, "size": 1, "backup": "none"}
+                for n in names]
+
+    try:
+        app._populate(rows("a.txt", "b.txt"))
+        app.tree.selection_set(app.tree.get_children()[1])
+        app._populate(rows("a.txt", "aa.txt", "b.txt"))
+        assert [r["name"] for r in app._selected_rows()] == ["b.txt"]
+        app._populate(rows("a.txt"))
+        assert app._selected_rows() == []
+    finally:
+        app._populate([])
+
+
+def test_disconnected_screen_has_no_leftover_figures(app):
+    app.device_label.config(text="서버 연결됨 · 기기 2대 중 2대 켜짐")
+    app.backup_status.config(text="백업: 완료 1")
+    app.config_path = None
+    app.refresh()
+    assert app.device_label.cget("text") == ""
+    assert app.backup_status.cget("text") == ""
+
+
 def test_toolbar_buttons_follow_selection(app, tmp_path):
     """선택 상태에 따라 버튼이 활성/비활성된다(안내 창으로 되돌리지 않도록)."""
     buttons = app._action_buttons
@@ -161,8 +189,14 @@ def test_toolbar_buttons_follow_selection(app, tmp_path):
         app.root.update()
         assert disabled("upload") and disabled("download")
 
-        # 설정이 있고 선택 없음 → 선택 불필요 동작만 활성
-        app.config_path = str(tmp_path / "config.json")
+        # 연결 전(등록·키 없음) → 설정이 있어도 전부 비활성
+        app.config_path = actions.create_config(
+            str(tmp_path / "online"), "https://s.example", "pc")
+        app._sync_action_states()
+        assert disabled("upload") and disabled("mkdir")
+
+        # 준비됐고 선택 없음 → 선택 불필요 동작만 활성
+        app.config_path = actions.create_config(str(tmp_path / "local"), None, "pc")
         app._sync_action_states()
         assert not disabled("upload")
         assert not disabled("mkdir")
