@@ -52,6 +52,9 @@ DIRECT_HOLDER_TIMEOUT = 3.0
 # 홀더 실제 한도보다 낙관적일 때(신고값 노후화 등) 같은 홀더로 매 청크·매 주기
 # 재시도하는 폭주를 막는다. 만료되면 다시 후보가 되어 공간 회수를 반영한다.
 QUOTA_BLOCK_SECONDS = 1800.0
+# 어느 경로로도 닿지 못한 홀더를 배치 후보에서 제외하는 기간(초). 서버는 기기가 꺼진 뒤
+# 몇 분 동안 온라인으로 보므로, 없으면 청크마다 전체 타임아웃을 기다린다.
+UNREACHABLE_BLOCK_SECONDS = 300.0
 # placement에 목표 카피 수보다 여유 있게 후보를 요청한다. 일부 홀더가 쿼터 초과
 # (507)나 도달 불가로 실패해도 같은 청크에서 대체 홀더로 넘어갈 수 있다.
 PLACEMENT_SPARE = 2
@@ -159,6 +162,10 @@ class ReplicationManager:
         self._udp_send = None
         # 보관 한도 초과(507)를 낸 홀더 → 배제 만료 시각(monotonic 초).
         self._quota_blocked: dict[str, float] = {}
+        # 이 기기가 맡아 둔 복제본 저장소(ParityStore). daemon이 주입한다.
+        self.hosted_store = None
+        # 닿지 못한 홀더 → 배제 만료 시각(monotonic 초).
+        self._unreachable: dict[str, float] = {}
         # 자기 device_id 미확정 경고를 1회만 남기기 위한 플래그.
         self._warned_no_self_device = False
         # 서버가 파일 매니페스트를 지원하는지(None=아직 모름). 404를 한 번 받으면
@@ -244,6 +251,17 @@ class ReplicationManager:
         ]:
             del self._quota_blocked[device_id]
         return list(self._quota_blocked)
+
+    def _unreachable_devices(self) -> list[str]:
+        """방금 닿지 못해 배제 중인 홀더 목록."""
+        now = time.monotonic()
+        return [d for d, until in self._unreachable.items() if until > now]
+
+    def _mark_unreachable(self, device_id: str) -> None:
+        self._unreachable[device_id] = time.monotonic() + UNREACHABLE_BLOCK_SECONDS
+        logger.info(
+            "홀더에 닿지 못함 — %.0f분간 배치 제외: dev=%s",
+            UNREACHABLE_BLOCK_SECONDS / 60, device_id)
 
     def set_udp_transport(self, fn) -> None:
         """직접 UDP(홀펀칭) 전송 콜백을 설정한다.
@@ -433,6 +451,36 @@ class ReplicationManager:
         plaintext = self._engine.decrypt(blob)
         self._storage_pool.write_ciphertext(virtual_path, blob, len(plaintext))
         return len(plaintext)
+
+    def fetch_hosted_chunk(
+        self, virtual_path: str, index: int, expected_hash: str | None
+    ) -> bytes | None:
+        """이 기기가 맡아 둔 복제본을 읽는다(네트워크 없음, 없으면 None)."""
+        if self.hosted_store is None:
+            return None
+        chunk_id = self._chunk_id(self._file_ref(virtual_path), index)
+        try:
+            data = self.hosted_store.fetch(chunk_id, self._auth.user_id or "")
+        except (FileNotFoundError, PermissionError):
+            return None
+        ok = self._verify_chunk(chunk_id, data, expected_hash, "local")
+        return data if ok else None
+
+    def fetch_chunk(
+        self, virtual_path: str, index: int, expected_hash: str | None,
+        skip: set[str] | None = None,
+    ) -> bytes | None:
+        """복제 홀더에서 청크 암호문 하나를 받는다(읽기 전용, 없으면 None).
+
+        skip은 방금 닿지 못한 기기다. 청크마다 연결 타임아웃을 반복하지 않게 건너뛴다.
+        """
+
+        async def _fetch() -> bytes | None:
+            chunk_id = self._chunk_id(self._file_ref(virtual_path), index)
+            return await self._fetch_from_any_holder(
+                await self._token(), chunk_id, expected_hash, skip)
+
+        return self._io.run_coroutine(_fetch())
 
     @staticmethod
     def _is_chunked_set(parts: list) -> bool:
@@ -725,7 +773,7 @@ class ReplicationManager:
         """부족한 카피를 채운다. (추가된 위치, 쓸 위치가 없었는지) 를 돌려준다."""
         # 한도 초과로 배제 중인 홀더는 매 청크마다 다시 걸러낸다(같은 파일의 첫
         # 청크에서 507이 나면 나머지 청크는 그 홀더를 요청하지 않는다).
-        exclude = list(self.quota_blocked_devices())
+        exclude = [*self.quota_blocked_devices(), *self._unreachable_devices()]
         if self_dev and self_dev not in exclude:
             exclude.append(self_dev)  # 로컬 카피는 아래에서 직접 기록한다
         if origin and origin not in exclude:
@@ -754,6 +802,8 @@ class ReplicationManager:
         for target in targets:
             if len(added) >= need:
                 break
+            if target["device_id"] in self._unreachable_devices():
+                continue  # 동시에 처리 중인 다른 청크가 방금 실패했다
             if target["local"]:
                 location = await self._store_local_copy(
                     token, chunk_id, data, target["source_id"],
@@ -1160,7 +1210,8 @@ class ReplicationManager:
         return True
 
     async def _fetch_from_any_holder(
-        self, token: str, chunk_id: str, expected_hash: str | None = None
+        self, token: str, chunk_id: str, expected_hash: str | None = None,
+        skip: set[str] | None = None,
     ) -> bytes | None:
         """온라인·도달 가능한 홀더에서 청크를 받아 무결성 검증까지 통과한 것을 반환한다.
 
@@ -1175,6 +1226,8 @@ class ReplicationManager:
             device_id = holder.get("device_id")
             address = holder.get("connection_address")
             if not device_id and not address:
+                continue
+            if skip and device_id in skip:
                 continue
             data = await self._holder_fetch(device_id, address, chunk_id, token)
             if data is None:
@@ -1471,6 +1524,8 @@ class ReplicationManager:
             if getattr(e, "status", None) == _QUOTA_STATUS:
                 self._mark_quota_blocked(device_id)
             else:
+                if getattr(e, "status", None) is None:
+                    self._mark_unreachable(device_id)
                 logger.info(
                     "홀더 store 실패(direct+udp+relay) dev=%s addr=%s: %s",
                     device_id, address, e,

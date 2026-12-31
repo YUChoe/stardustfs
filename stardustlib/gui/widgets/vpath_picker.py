@@ -12,7 +12,8 @@ import tkinter as tk
 from collections.abc import Callable
 from tkinter import ttk
 
-from stardustlib.gui import actions, theme
+from stardustlib.gui import actions, errors, theme
+from stardustlib.gui.widgets.placement import centre_on
 
 
 class VPathPicker:
@@ -29,6 +30,7 @@ class VPathPicker:
     def _build(self) -> None:
         win = tk.Toplevel(self.app.root)
         self.win = win
+        win.withdraw()  # 위치를 정한 뒤 표시한다(centre_on)
         win.title(self.t["pick_folder"])
         win.geometry("420x420")
         self.app.make_modal(win, self.app.root)
@@ -60,6 +62,7 @@ class VPathPicker:
         ttk.Button(btns, text=self.t["pick_here"],
                    command=self._choose).pack(side="right", padx=(0, 6))
         ttk.Button(btns, text=self.t["up"], command=self._up).pack(side="left")
+        centre_on(win, self.app.root)
 
     # --- 탐색 ---
 
@@ -73,7 +76,7 @@ class VPathPicker:
             if not self.win.winfo_exists():
                 return
             if not ok:
-                self.error_label.config(text=str(payload))
+                self.error_label.config(text=errors.describe(payload, self.t))
                 return
             self.error_label.config(text="")
             self._dirs = [r["name"] for r in payload["rows"]

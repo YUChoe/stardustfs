@@ -27,11 +27,13 @@ from stardustlib.exceptions import (
     KeyBackupPreconditionError,
 )
 from stardustlib.key_backup_engine import KeyBackupEngine, blob_format
+from stardustlib.key_check import require_match, server_sample
 
 logger = logging.getLogger(__name__)
 
 _TIMEOUT = 10.0
 _MAX_PASSWORD_ATTEMPTS = 3
+MIN_PASSWORD_LEN = 8  # 새 키 백업 암호의 최소 길이(CLI·GUI 공용)
 KEY_SIZE = 32
 
 
@@ -130,7 +132,9 @@ class KeyBackupClient:
             async with httpx.AsyncClient(timeout=self._timeout) as client:
                 resp = await client.get(self._url, headers=await self._headers())
         except (httpx.TimeoutException, httpx.NetworkError) as e:
-            raise KeyBackupError(f"서버에 연결할 수 없습니다: {e}") from e
+            raise KeyBackupError(
+                f"서버에 연결할 수 없습니다: {e}", code="network"
+            ) from e
         if resp.status_code == 404:
             return None
         if resp.status_code >= 400:
@@ -162,7 +166,9 @@ class KeyBackupClient:
                     self._url, headers=await self._headers(condition), content=blob
                 )
         except (httpx.TimeoutException, httpx.NetworkError) as e:
-            raise KeyBackupError(f"서버에 연결할 수 없습니다: {e}") from e
+            raise KeyBackupError(
+                f"서버에 연결할 수 없습니다: {e}", code="network"
+            ) from e
         if resp.status_code == 412:
             raise KeyBackupPreconditionError("다른 기기가 먼저 키 백업을 변경했습니다")
         if resp.status_code >= 400:
@@ -191,7 +197,17 @@ def _decrypt_with_retries(
         except IntegrityError as e:
             last = e
             logger.warning("키 백업 암호가 올바르지 않습니다")
-    raise KeyBackupError("키 백업 암호가 올바르지 않습니다") from last
+    raise KeyBackupError(
+        "키 백업 암호가 올바르지 않습니다", code="wrong_password"
+    ) from last
+
+
+async def _fetch_required(client: KeyBackupClient) -> tuple[bytes, BackupInfo]:
+    """서버 백업을 받는다. 없으면 KeyBackupError(code="no_backup")."""
+    fetched = await client.fetch()
+    if fetched is None:
+        raise KeyBackupError("서버에 키 백업이 없습니다", code="no_backup")
+    return fetched
 
 
 async def _try_upgrade_to_v2(
@@ -213,12 +229,31 @@ async def _try_upgrade_to_v2(
 # --- 공개 흐름 ---
 
 
+async def _check_existing_data(auth_client, local_key: bytes | None) -> None:
+    """키 백업을 처음 만들기 전에 서버 데이터가 이 키의 것인지 확인한다.
+
+    데이터가 없으면(신규 계정) 통과한다. 데이터가 있는데 이 기기에 키가 없으면 새 키를
+    만들 수 없다 — 기존 파일을 열 수 없는 키가 계정의 백업이 된다.
+    """
+    sample = await server_sample(auth_client)
+    if sample is None:
+        return
+    if local_key is None:
+        raise KeyBackupError(
+            "이 계정에는 이미 파일이 있지만 키 백업이 없습니다. 새 키는 만들지 않았습니다",
+            code="data_without_backup",
+        )
+    require_match(local_key, sample)
+
+
 async def provision_key(
     auth_client, key_file: str, key_backup: dict, prompts: KeyPrompts,
     engine: KeyBackupEngine | None = None,
 ) -> str:
     """등록 직후 키를 결정한다(design 6장). 결과: ``created`` | ``restored``.
 
+    - 서버에 백업이 없고 데이터만 있으면: 로컬 키가 그 데이터의 키일 때만 백업한다.
+      아니면 KeyBackupError(code="data_without_backup" | "mismatch").
     - 서버에 백업이 없으면: 로컬 키 파일이 있으면 그 키를, 없으면 새 32바이트 키를
       메모리에서 만들어 v2로 암호화해 ``If-None-Match: *`` 로 올린다. 201 이면 키 파일을
       원자적으로 기록한다. 412(다른 기기가 먼저 생성)이면 생성 키를 버리고 복원한다.
@@ -227,6 +262,7 @@ async def provision_key(
     engine = engine or KeyBackupEngine()
     if not key_backup.get("exists"):
         local = _read_local_key(key_file)
+        await _check_existing_data(auth_client, local)
         key = local if local is not None else os.urandom(KEY_SIZE)
         password = prompts.new_password()
         client = KeyBackupClient(auth_client)
@@ -257,10 +293,7 @@ async def restore_key(
     """
     engine = engine or KeyBackupEngine()
     client = KeyBackupClient(auth_client)
-    fetched = await client.fetch()
-    if fetched is None:
-        raise KeyBackupError("서버에 키 백업이 없습니다")
-    blob, info = fetched
+    blob, info = await _fetch_required(client)
     key, password = _decrypt_with_retries(blob, prompts, engine)
     if len(key) != KEY_SIZE:
         raise KeyBackupError("복원된 키 길이가 올바르지 않습니다")
@@ -274,7 +307,8 @@ async def restore_key(
     elif not replace:
         raise KeyBackupError(
             "로컬 키가 서버 백업과 다릅니다. 로컬 키는 변경하지 않았습니다. "
-            "교체하려면 'stardustfs key restore --replace' 를 사용하세요"
+            "교체하려면 'stardustfs key restore --replace' 를 사용하세요",
+            code="conflict",
         )
     else:
         if not prompts.confirm_replace():
@@ -297,10 +331,7 @@ async def rewrap_key(
     """
     engine = engine or KeyBackupEngine()
     client = KeyBackupClient(auth_client)
-    fetched = await client.fetch()
-    if fetched is None:
-        raise KeyBackupError("서버에 키 백업이 없습니다")
-    blob, info = fetched
+    blob, info = await _fetch_required(client)
     key, _old = _decrypt_with_retries(blob, prompts, engine)
     new_blob = engine.encrypt_for_backup(key, prompts.new_password())
     return await client.replace(new_blob, info.sha256)
@@ -316,10 +347,7 @@ async def upgrade_backup(
     """
     engine = engine or KeyBackupEngine()
     client = KeyBackupClient(auth_client)
-    fetched = await client.fetch()
-    if fetched is None:
-        raise KeyBackupError("서버에 키 백업이 없습니다")
-    blob, info = fetched
+    blob, info = await _fetch_required(client)
     if info.format >= 2:
         return "already_v2"
     key, password = _decrypt_with_retries(blob, prompts, engine)

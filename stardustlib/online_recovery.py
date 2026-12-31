@@ -31,12 +31,14 @@ class OnlineRecoveryManager:
         p2p_server,
         *,
         check_interval: int = _DEFAULT_CHECK_INTERVAL,
+        on_recovered=None,
     ) -> None:
         self._auth_client = auth_client
         self._device_mgr = device_mgr
         self._sync_client = sync_client
         self._p2p_server = p2p_server
         self._check_interval = check_interval
+        self._on_recovered = on_recovered  # 복구를 마친 뒤 한 번 부르는 콜백
         self._task: asyncio.Task | None = None  # type: ignore[type-arg]
         self._running = False
         self._recovered = False
@@ -85,6 +87,8 @@ class OnlineRecoveryManager:
                     self._recovered = True
                     self._running = False
                     logger.info("Online recovery completed successfully")
+                    if self._on_recovered is not None:
+                        self._on_recovered()
                     break
             except asyncio.CancelledError:
                 break

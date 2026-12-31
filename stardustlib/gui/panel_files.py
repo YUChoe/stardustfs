@@ -65,7 +65,8 @@ class FilesPanelMixin:
         self.account_label.pack(side="right", padx=(0, 8))
 
         ttk.Button(pframe, text=t["up"], command=self._up).pack(side="left")
-        ttk.Button(pframe, text=t["refresh"], command=self.refresh).pack(
+        ttk.Button(pframe, text=t["refresh"],
+                   command=lambda: self.refresh(quiet=False)).pack(
             side="left", padx=(6, 10))
         self.breadcrumb = Breadcrumb(pframe, self._navigate,
                                      dark=self.theme == "dark")
@@ -103,10 +104,18 @@ class FilesPanelMixin:
             holder, text="", anchor="center",
             foreground=theme.text_colour("fg_subtle", dark=self.theme == "dark"))
 
+        self._over_backup = False
+        self.tree.bind("<Motion>", self._tree_motion, add="+")
+        tooltip.attach(self.tree, lambda: (
+            self.t["tip_backup_state"] if self._over_backup else ""))
         self.tree.bind("<Double-1>", self._on_double)
         self.tree.bind("<<TreeviewSelect>>", self._sync_action_states)
         self._build_context_menu()
         self._sync_action_states()
+
+    def _tree_motion(self, event) -> None:
+        """'백업' 열 위에서만 상태의 뜻을 툴팁으로 설명한다."""
+        self._over_backup = self.tree.identify_column(event.x) == "#3"
 
     def _build_action_toolbar(self, parent) -> None:
         """액션 툴바 — action_defs.TOOLBAR_GROUPS 정의대로 만든다.
@@ -187,7 +196,7 @@ class FilesPanelMixin:
         if iid and iid not in self.tree.selection():
             self.tree.selection_set(iid)
         rows = self._selected_rows()
-        has_config = bool(self.config_path)
+        has_config = self._ready()
         for index, action in self._ctx_entries:
             enabled = action_defs.is_enabled(action, rows, has_config=has_config)
             if action.key == "upload_cancel":
@@ -210,7 +219,7 @@ class FilesPanelMixin:
         # 툴바는 목록보다 먼저 만들어지므로(하단 공간 선점) 첫 호출에는 tree가 없다.
         # 언어 전환 재구성 중에는 옛 tree 객체가 남아 있으나 이미 파괴된 상태다.
         rows = self._selected_rows() if self._tree_alive() else []
-        has_config = bool(self.config_path)
+        has_config = self._ready()
         for group in action_defs.TOOLBAR_GROUPS:
             for action in group:
                 btn = buttons.get(action.key)
@@ -223,7 +232,7 @@ class FilesPanelMixin:
     def _navigate(self, vpath: str) -> None:
         """브레드크럼 세그먼트 등에서 지정한 경로로 이동한다."""
         self._set_vpath(vpath)
-        self.refresh()
+        self.refresh(quiet=False)
 
     def _set_vpath(self, vpath: str) -> None:
         """현재 경로를 바꾸고 브레드크럼에 반영한다(경로의 단일 원천)."""
@@ -232,21 +241,27 @@ class FilesPanelMixin:
         if bc is not None:
             bc.set_path(self.vpath)
 
-    def refresh(self, counts: bool = True) -> None:
-        if not self.config_path:
+    def refresh(self, counts: bool = True, *, quiet: bool = True) -> None:
+        """현재 폴더를 다시 읽는다. quiet이면 직전 결과 문구를 남긴다."""
+        # 준비되지 않았으면 파일 목록을 보여주지 않는다(코어 초기화도 하지 않음).
+        hint = self._setup_hint()
+        if hint:
             self._populate([])
-            self._set_status(self.t["select_config_hint"])
-            return
-        # 로그인하지 않았으면 파일 목록을 보여주지 않는다(코어 초기화도 하지 않음).
-        if not self._logged_in():
-            self._populate([])
-            self._set_status(self.t["login_required"])
+            for label in (self.storage_label, self.device_label, self.backup_status):
+                label.config(text="")  # 연결을 해제한 뒤 이전 수치를 남기지 않는다
+            self._set_idle(self.t["ready"])
             return
         cfg = self.config_path
         vp = self.vpath
         self._submit(lambda: actions.browse(cfg, vp),
                      lambda d: self._show_browse(d, counts),
-                     self.t["busy_browse"])
+                     self.t["busy_browse"], quiet=quiet)
+
+    def _setup_hint(self) -> str:
+        """연결이 덜 끝났을 때 목록 자리에 보일 안내(준비됐으면 빈 문자열)."""
+        key = {"no_config": "select_config_hint", "enroll": "login_required",
+               "key": "setup_key_hint"}.get(actions.setup_state(self.config_path))
+        return self.t[key] if key else ""
 
     def _after_write(self) -> None:
         """쓰기 작업 후: 캐시 세션 무효화(용량 갱신) + 새로고침."""
@@ -338,6 +353,7 @@ class FilesPanelMixin:
     def _populate(self, rows: list[dict]) -> None:
         """서버 목록을 그린다. 상위 이동 행과 업로드 진행 행을 함께 얹는다."""
         self._last_rows = list(rows)
+        kept = self._selected_names()
         self.tree.delete(*self.tree.get_children())
         self._rows = {}
         self._update_headings()
@@ -364,8 +380,18 @@ class FilesPanelMixin:
             self._rows[iid] = r
         self._render_uploads()
         self._update_empty_state(rows)
-        # 목록을 다시 채우면 선택이 사라지므로 버튼 상태도 함께 되돌린다.
+        # 주기 갱신이 사용자의 선택을 풀지 않게 같은 폴더의 같은 이름을 다시 고른다.
+        self._listed_vpath = self.vpath
+        self.tree.selection_set([
+            iid for iid, r in self._rows.items()
+            if r["name"] in kept and not r.get("parent") and not r.get("upload")])
         self._sync_action_states()
+
+    def _selected_names(self) -> set[str]:
+        """지금 고른 항목 이름. 폴더를 옮긴 직후면 비어 있다."""
+        if getattr(self, "_listed_vpath", None) != self.vpath:
+            return set()
+        return {r["name"] for r in self._selected_rows()}
 
     def _update_empty_state(self, rows: list[dict]) -> None:
         """행이 없을 때만 사유별 안내를 목록 위에 겹쳐 보여준다."""
@@ -375,13 +401,7 @@ class FilesPanelMixin:
         if rows or getattr(self, "_uploads", None):
             label.place_forget()
             return
-        if not self.config_path:
-            text = self.t["select_config_hint"]
-        elif not self._logged_in():
-            text = self.t["login_required"]
-        else:
-            text = self.t["empty_folder"]
-        label.config(text=text)
+        label.config(text=self._setup_hint() or self.t["empty_folder"])
         label.place(relx=0.5, rely=0.4, anchor="center")
 
     def _render_uploads(self) -> None:
@@ -404,9 +424,9 @@ class FilesPanelMixin:
         self._populate(d["rows"])
         # 스토리지 상태: 소스 수 + 사용/총 용량
         self.storage_label.config(text=self.t["storage_status"].format(
-            sources=d.get("sources", 0), used=human_bytes(d["used"]),
-            total=human_bytes(d["total"]),
-        ))
+            sources=d.get("sources", 0)))
+        self._storage_detail = self.t["storage_detail"].format(
+            used=human_bytes(d["used"]), total=human_bytes(d["total"]))
         bs = d.get("backup_summary")
         if bs:
             self.backup_status.config(text=self.t["backup_summary"].format(

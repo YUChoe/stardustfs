@@ -6,18 +6,19 @@ str.format 자리표시자를 사용한다. 사용자 대상 영어는 영국 �
 
 from __future__ import annotations
 
+from stardustlib.gui import i18n_setup
+
 _KO: dict[str, str] = {
     "app_title": "StardustFS",
     "ready": "준비됨",
     "err": "오류",
-    "need_config": "먼저 설정 파일을 선택하세요.",
-    "select_config_hint": "설정 파일을 선택하세요 (새 설정... 또는 설정...).",
-    "login_required": "기기를 등록하면 파일을 볼 수 있습니다.",
-    "empty_folder": "이 폴더는 비어 있습니다.",
+    "need_config": "먼저 '이 PC 연결'을 진행하세요.",
+    "select_config_hint": "아직 연결되지 않았습니다. 오른쪽 위 '이 PC 연결'을 눌러 등록 코드를 입력하세요.",
+    "login_required": "이 PC를 연결하면 파일을 볼 수 있습니다. 오른쪽 위 '이 PC 연결'을 누르세요.",
+    "empty_folder": "이 폴더는 비어 있습니다. 업로드를 눌러 파일을 추가하세요.",
     # 상단
-    "new_config": "새 설정...",
-    "choose_config": "설정...",
-    "logout": "로그아웃",
+    "new_config": "새 설정 만들기...",
+    "choose_config": "기존 설정 열기...",
     # 폼 다이얼로그
     "form_ok": "확인",
     "form_cancel": "취소",
@@ -31,19 +32,13 @@ _KO: dict[str, str] = {
     # 배너
     "banner_repeat": " ({count}회)",
     # daemon
-    "daemon_unknown": "daemon: ?",
-    "daemon_running_short": "daemon: 실행 중",
-    "daemon_running": "daemon: 실행 중 (pid={pid})",
-    "daemon_stale": "daemon: stale(비정상 종료?)",
-    "daemon_stopped": "daemon: 미실행",
-    "daemon_start": "daemon 시작",
-    "daemon_stop": "daemon 정지",
-    "daemon_starting": "daemon 자동 시작 중...",
-    "daemon_restart": "소스 변경 반영 — daemon 리로드 중...",
-    "daemon_started": "daemon 시작(pid={pid})",
-    "daemon_stop_req": "daemon 정지 요청",
-    "daemon_start_busy": "daemon 시작 중...",
-    "daemon_stop_busy": "daemon 정지 중...",
+    "daemon_unknown": "동기화: 확인 중",
+    "daemon_running_short": "동기화: 실행 중",
+    "daemon_running": "동기화 프로그램 실행 중 (pid={pid})",
+    "daemon_stale": "동기화: 응답 없음, 다시 시작 중",
+    "daemon_stopped": "동기화: 멈춤",
+    "daemon_starting": "동기화를 시작하는 중...",
+    "daemon_restart": "저장 공간 변경을 반영하는 중...",
     "devices": "디바이스",
     "storage": "스토리지",
     # 경로
@@ -79,10 +74,10 @@ _KO: dict[str, str] = {
     "tip_move": "선택 항목을 다른 폴더로 옮깁니다.",
     "tip_copy": "선택 파일을 다른 폴더로 복사합니다.",
     "tip_delete": "선택 항목을 삭제합니다(되돌릴 수 없습니다).",
-    "tip_backup_now": "선택 파일의 청크를 다른 기기에 복제해 둡니다.",
-    "tip_heal_now": "복제본 수가 모자란 청크를 채웁니다.",
-    "tip_restore_now": "다른 기기의 복제본에서 파일을 되살립니다.",
-    "tip_ctx_announce": "데몬에 지금 백업하라고 알립니다(주기를 기다리지 않음).",
+    "tip_backup_now": "선택한 파일의 암호화된 사본을 다른 기기에 저장합니다.",
+    "tip_heal_now": "사본 수가 모자란 파일을 채웁니다.",
+    "tip_restore_now": "다른 기기의 사본에서 파일을 되살립니다.",
+    "tip_ctx_announce": "다음 예약 시각을 기다리지 않고 지금 백업합니다.",
     "tip_upload_cancel": "아직 시작하지 않은 업로드를 취소합니다.",
     # 툴팁(비활성 사유)
     "need_any": "항목을 하나 이상 선택하세요.",
@@ -93,22 +88,23 @@ _KO: dict[str, str] = {
     "busy_browse": "조회 중...",
     "cap": "용량: 사용 {used} / 총 {total} (가용 {avail}) · 보류 {pending}",
     "backup_summary": "백업: 완료 {replicated} · 대기 {pending} · 미백업 {none}",
-    "storage_status": "스토리지: 소스 {sources} · {used}/{total}",
-    "device_status": "디바이스: {online}/{total} 온라인",
+    "storage_status": "저장 공간 {sources}곳",
+    "storage_detail": "사용 {used} / 전체 {total}",
+    "device_status": "서버 연결됨 · 기기 {total}대 중 {online}대 켜짐",
     "backup_busy": "백업 중...",
     "heal_busy": "복제 점검 중...",
     "restore_busy": "복원 중...",
-    "backup_done": "백업 완료: {ok}개 / 미완료(pending) {pending}개",
+    "backup_done": "백업 완료: {ok}개 / 아직 사본이 모자란 파일 {pending}개",
     "backup_delegated": " · 다른 기기에 위임 {count}건",
-    "backup_progress": "백업 중: {name} {done}/{total} 청크",
-    "backup_progress_reading": "백업 준비 중: {name} {done}/{total} 청크 읽는 중",
+    "backup_progress": "백업 중: {name} {done}/{total}",
+    "backup_progress_reading": "백업 준비 중: {name} {done}/{total}",
     "backup_delegate_offline": " · 위임 실패(오프라인): {devices}",
     "restore_done": "복원 완료: {ok}개 / 실패 {failed}개",
     # 즉시 백업 요청(announce)
     "ctx_announce": "지금 백업 요청",
     "announce_busy": "백업 요청 중...",
-    "announce_done": "백업 요청 완료: {count}개 (데몬이 곧 처리)",
-    "announce_no_daemon": "데몬이 실행 중이 아닙니다. 백업 요청을 보낼 수 없습니다.",
+    "announce_done": "백업을 요청했습니다: {count}개",
+    "announce_no_daemon": "동기화가 실행 중이 아니어서 백업을 요청하지 못했습니다. 잠시 뒤 다시 시도하세요.",
     "err_status": "오류: {msg}",
     # 업로드/다운로드
     "upload_pick": "업로드할 파일",
@@ -137,104 +133,56 @@ _KO: dict[str, str] = {
     "copy_busy": "복사 중...",
     "copy_prefix": "복사본-",
     # 디바이스 창
-    "devices_title": "내 디바이스",
-    "devices_busy": "디바이스 조회 중...",
     "online": "온라인",
     "offline": "오프라인",
     "this_device": "현재",
     # 스토리지 창
-    "sources_title": "스토리지 소스",
-    "src_add_dir": "디렉토리 추가",
-    "src_add_loop": "루프백 추가",
+    "src_add_loop": "저장 공간 추가",
     "src_remove": "제거",
     "close": "닫기",
-    "src_pick_dir": "디렉토리 소스로 추가할 폴더",
-    "src_loop_path": "루프백 이미지 경로",
+    "src_loop_path": "저장 공간 파일 위치",
     "src_loop_size_prompt": "크기(MB):",
-    "src_remove_confirm": (
-        "소스 '{id}'를 설정에서 제거할까요?\n물리 데이터는 삭제되지 않으나 해당 "
-        "소스의 파일은 접근 불가가 되며, 실행 중인 daemon은 재시작해야 반영됩니다."
-    ),
-    "src_detach_confirm": (
-        "소스 '{id}'를 분리할까요?\n그 소스의 파일을 남은 로컬 소스로 모두 이동한 "
-        "뒤에야 분리됩니다(.img는 삭제되지 않음). daemon은 정지 상태를 권장합니다."
-    ),
+    "src_detach_confirm": "저장 공간 '{id}'을(를) 분리할까요?\n그 안의 파일을 이 PC의 다른 저장 공간으로 모두 옮긴 뒤에 분리합니다.",
     "src_detach_busy": "분리 준비(파일 이동) 중...",
     "src_detach_done": "분리 완료: {moved}개 파일 이동",
-    "src_detach_blocked": (
-        "분리 보류: {unmoved}개 파일을 옮길 곳이 없습니다(로컬 용량 부족). "
-        "용량 확보 후 다시 시도하세요."
-    ),
-    "src_remote_no_detach": (
-        "리모트(다른 디바이스) 스토리지는 여기서 분리할 수 없습니다. "
-        "해당 디바이스에서 관리하세요."
-    ),
+    "src_detach_blocked": "분리하지 못했습니다. 파일 {unmoved}개를 옮길 공간이 없습니다. 공간을 확보한 뒤 다시 시도하세요.",
+    "src_remote_no_detach": "다른 기기의 저장 공간은 그 기기에서 분리할 수 있습니다.",
     "col_scope": "위치",
     "col_device": "디바이스",
-    "mgmt_panel_title": "스토리지 · 디바이스",
+    "mgmt_panel_title": "저장 공간 · 디바이스",
     "col_src_name": "이름",
     "col_status": "상태",
     "col_capacity": "용량",
     "col_path": "경로",
     "scope_local": "로컬",
     "scope_remote": "리모트",
-    "status_online": "온라인",
-    "status_offline": "오프라인",
+    "status_online": "켜짐",
+    "status_offline": "꺼짐",
     "src_ready": "준비됨",
     "src_initializing": "초기화 중",
-    "src_kind_loopback": "루프백",
-    "src_kind_directory": "디렉토리",
-    "src_init_busy": "스토리지 초기화 중...",
-    "transfer_init_block": "스토리지 초기화 중입니다. 잠시 후 다시 시도하세요.",
+    "src_kind_loopback": "파일형 저장 공간",
+    "src_kind_directory": "폴더",
+    "src_init_busy": "저장 공간을 준비하는 중...",
+    "transfer_init_block": "저장 공간을 준비하는 중입니다. 잠시 후 다시 시도하세요.",
     # 기기 등록 / 키 복원 (계정 비밀번호는 입력하지 않는다)
-    "enroll": "기기 등록",
-    "enroll_title": "기기 등록",
-    "enroll_server": "서버 URL:",
-    "enroll_code": "등록 코드 (웹 대시보드에서 발급, 예: 7KQ2-M9XD):",
-    "enroll_keypw": "키 백업 암호 (기존 계정이면 기존 암호, 처음이면 새 암호 8자 이상):",
-    "enroll_keypw2": "키 백업 암호 확인 (처음 등록할 때만 입력):",
-    "enroll_busy": "기기 등록 중...",
-    "enroll_ok": "기기 등록 완료: {device}",
-    "enroll_key_failed": (
-        "기기 등록은 완료됐지만 키 설정에 실패했습니다: {reason}. "
-        "키 복원 창에서 키 백업 암호로 복원하세요."
-    ),
-    "enroll_server_update": (
-        "서버 업데이트가 필요합니다(서버가 기기 등록을 지원하지 않습니다)."
-    ),
-    "restore_key": "키 복원...",
-    "restore_key_title": "키 복원",
-    "restore_key_pw": "키 백업 암호:",
-    "restore_key_busy": "키 복원 중...",
-    "restore_key_ok": "키 복원 완료({result}). 동기화를 다시 시작합니다.",
-    "restore_key_replace": "로컬 키가 서버 백업과 다르면 교체 (기존 키는 .bak 파일로 보존)",
-    "restore_key_replace_confirm": (
-        "로컬 키 파일을 서버 백업의 키로 교체합니다. 기존 키는 같은 폴더에 "
-        ".bak 파일로 보존됩니다. 계속할까요?"
-    ),
-    "state_enrollment_required": (
-        "이 기기는 폐기되었거나 인증이 만료되어 온라인 기능을 멈췄습니다. "
-        "웹 대시보드에서 재등록 코드를 받아 '기기 등록'을 다시 하세요."
-    ),
-    "state_key_missing": (
-        "키 파일이 없어 동기화하지 않습니다. '파일 > 키 복원...' 으로 복원하세요."
-    ),
-    "state_key_mismatch": (
-        "서버 데이터와 로컬 키가 맞지 않아 동기화를 중단했습니다(로컬 키는 그대로). "
-        "복구: '파일 > 키 복원...' 에서 '로컬 키가 서버 백업과 다르면 교체'를 선택하세요."
-    ),
-    "state_sync_rejected": (
-        "서버가 동기화 쓰기를 거부했습니다. 클라이언트와 서버 버전을 확인하세요."
-    ),
-    "logout_busy": "로그아웃 중...",
-    "logout_ok": "로그아웃 완료",
     # 새 설정
-    "nc_pick_dir": "설정/저장 폴더 선택 (비어 있는 폴더 권장)",
-    "nc_server": "서버 URL (비우면 오프라인 전용):",
+    "nc_pick_dir": "StardustFS 데이터 폴더 (비어 있는 폴더 권장)",
+    "nc_server": "서버 주소 (비우면 이 PC에서만 사용):",
     "nc_device": "디바이스 이름:",
-    "nc_busy": "설정 생성 중...",
-    "nc_done": (
-        "설정을 생성했습니다. '기기 등록'에서 웹에서 받은 등록 코드를 입력하세요."
+    "nc_busy": "설정을 만드는 중...",
+    # 연결 상태
+    "server_unreachable": "서버 연결 안 됨 · 다시 연결하는 중",
+    "server_signed_out": "연결되지 않음",
+    "server_offline_mode": "이 PC에서만 사용 중",
+    "daemon_waiting_server": "동기화: 서버 연결 대기 중",
+    "status_no_server": "서버 연결 안 됨",
+    "mgmt_failed": "저장 공간·디바이스 목록을 읽지 못했습니다. ({msg})",
+    # 백업 상태 설명
+    "tip_backup_state": (
+        "완료: 암호화된 사본이 정한 수만큼 있습니다.\n"
+        "대기: 사본이 정한 수보다 적습니다. 다른 기기를 켜거나 저장 공간을 추가하면\n"
+        "이어서 백업합니다. 괄호는 지금 있는 사본 수/정한 수입니다.\n"
+        "—: 아직 백업하지 않았습니다. 원본이 있는 기기를 켜야 받을 수 있습니다."
     ),
     # 메뉴 / 트레이
     "menu_language": "언어",
@@ -246,25 +194,30 @@ _KO: dict[str, str] = {
     "menu_manage": "관리",
     "menu_file": "파일",
     "tray_open": "열기",
-    "tray_quit": "종료",
-    "tray_minimised": "트레이로 최소화되었습니다.",
-    "tray_hint": "창을 닫아도 종료되지 않고 트레이에서 계속 실행됩니다. "
-                 "완전히 끄려면 트레이 아이콘에서 '종료'를 고르세요.",
-    "tray_disabled_hint": "트레이 비활성(pystray 미설치): 창 닫기 = 종료. "
-                          "설치: pip install -r requirements.txt",
+    "tray_quit": "종료 (동기화도 멈춤)",
+    "tray_hint": (
+        "창을 닫아도 동기화는 계속됩니다. 완전히 끝내려면 작업 표시줄 오른쪽의 "
+        "StardustFS 트레이 아이콘을 오른쪽 클릭하고 '종료'를 고르세요."
+    ),
+    "tray_disabled_hint": "트레이를 쓸 수 없어 창을 닫으면 동기화도 함께 멈춥니다.",
 }
 
 _EN: dict[str, str] = {
     "app_title": "StardustFS",
     "ready": "Ready",
     "err": "Error",
-    "need_config": "Select a config file first.",
-    "select_config_hint": "Select a config file (New Config... or Open Config...).",
-    "login_required": "Register this device to view your files.",
-    "empty_folder": "This folder is empty.",
-    "new_config": "New Config...",
-    "choose_config": "Open Config...",
-    "logout": "Sign Out",
+    "need_config": "Choose Connect This PC first.",
+    "select_config_hint": (
+        "Not connected yet. Choose Connect This PC at the top right and enter your "
+        "enrolment code."
+    ),
+    "login_required": (
+        "Connect this PC to see your files. Choose Connect This PC at the top "
+        "right."
+    ),
+    "empty_folder": "This folder is empty. Choose Upload to add files.",
+    "new_config": "Create New Settings...",
+    "choose_config": "Open Existing Settings...",
     "form_ok": "OK",
     "form_cancel": "Cancel",
     "form_browse": "Browse",
@@ -274,19 +227,13 @@ _EN: dict[str, str] = {
     "pick_folder": "Choose Folder",
     "pick_here": "Choose",
     "banner_repeat": " ({count}×)",
-    "daemon_unknown": "daemon: ?",
-    "daemon_running_short": "daemon: running",
-    "daemon_running": "daemon: running (pid={pid})",
-    "daemon_stale": "daemon: stale (crashed?)",
-    "daemon_stopped": "daemon: stopped",
-    "daemon_start": "Start daemon",
-    "daemon_stop": "Stop daemon",
-    "daemon_starting": "Auto-starting daemon...",
-    "daemon_restart": "Applying source change — reloading daemon...",
-    "daemon_started": "daemon started (pid={pid})",
-    "daemon_stop_req": "daemon stop requested",
-    "daemon_start_busy": "Starting daemon...",
-    "daemon_stop_busy": "Stopping daemon...",
+    "daemon_unknown": "Sync: checking",
+    "daemon_running_short": "Sync: running",
+    "daemon_running": "Sync process running (pid={pid})",
+    "daemon_stale": "Sync: not responding, restarting",
+    "daemon_stopped": "Sync: stopped",
+    "daemon_starting": "Starting sync...",
+    "daemon_restart": "Applying the storage change...",
     "devices": "Devices",
     "storage": "Storage",
     "up": "↑ Up",
@@ -318,11 +265,10 @@ _EN: dict[str, str] = {
     "tip_move": "Move the selection to another folder.",
     "tip_copy": "Copy the selected file to another folder.",
     "tip_delete": "Delete the selection (this cannot be undone).",
-    "tip_backup_now": "Replicate the selected files' chunks to other devices.",
-    "tip_heal_now": "Top up chunks that have too few copies.",
-    "tip_restore_now": "Rebuild the file from copies held by other devices.",
-    "tip_ctx_announce": "Tell the daemon to back up now, without waiting for its "
-                        "next cycle.",
+    "tip_backup_now": "Store encrypted copies of the selected files on other devices.",
+    "tip_heal_now": "Top up files that have too few copies.",
+    "tip_restore_now": "Rebuild the file from copies on other devices.",
+    "tip_ctx_announce": "Back up now, without waiting for the next scheduled run.",
     "tip_upload_cancel": "Cancel uploads that have not started yet.",
     "need_any": "Select at least one item.",
     "need_one": "Select exactly one item.",
@@ -331,22 +277,26 @@ _EN: dict[str, str] = {
     "busy_browse": "Loading...",
     "cap": "Storage: {used} used / {total} total ({avail} free) · pending {pending}",
     "backup_summary": "Backup: done {replicated} · pending {pending} · none {none}",
-    "storage_status": "Storage: {sources} sources · {used}/{total}",
-    "device_status": "Devices: {online}/{total} online",
+    "storage_status": "Storage: {sources}",
+    "storage_detail": "{used} used of {total}",
+    "device_status": "Server connected · {online} of {total} devices on",
     "backup_busy": "Backing up...",
     "heal_busy": "Checking copies...",
     "restore_busy": "Restoring...",
-    "backup_done": "Backed up: {ok} done / {pending} pending",
+    "backup_done": "Backed up: {ok} / still short of copies: {pending}",
     "backup_delegated": " · delegated to {count} device(s)",
-    "backup_progress": "Backing up: {name} {done}/{total} chunks",
-    "backup_progress_reading": "Preparing backup: {name} reading {done}/{total} chunks",
+    "backup_progress": "Backing up: {name} {done}/{total}",
+    "backup_progress_reading": "Preparing backup: {name} {done}/{total}",
     "backup_delegate_offline": " · delegation failed (offline): {devices}",
     "restore_done": "Restored: {ok} done / {failed} failed",
     # Immediate backup request (announce)
     "ctx_announce": "Back up now",
     "announce_busy": "Requesting backup...",
-    "announce_done": "Backup requested: {count} file(s), the daemon will handle it shortly",
-    "announce_no_daemon": "The daemon is not running, so the backup request could not be sent.",
+    "announce_done": "Backup requested: {count} file(s)",
+    "announce_no_daemon": (
+        "Sync is not running, so the backup request could not be sent. Try again "
+        "shortly."
+    ),
     "err_status": "Error: {msg}",
     "upload_pick": "File to upload",
     "uploading": "Uploading: {name}",
@@ -372,38 +322,25 @@ _EN: dict[str, str] = {
     "move_busy": "Moving...",
     "copy_busy": "Copying...",
     "copy_prefix": "copy-",
-    "devices_title": "My Devices",
-    "devices_busy": "Loading devices...",
     "online": "online",
     "offline": "offline",
     "this_device": "this",
-    "sources_title": "Storage Sources",
-    "src_add_dir": "Add Directory",
-    "src_add_loop": "Add Loopback",
+    "src_add_loop": "Add Storage",
     "src_remove": "Remove",
     "close": "Close",
-    "src_pick_dir": "Folder to add as a directory source",
-    "src_loop_path": "Loopback image path",
+    "src_loop_path": "Storage file location",
     "src_loop_size_prompt": "Size (MB):",
-    "src_remove_confirm": (
-        "Remove source '{id}' from the config?\nThe physical data is not deleted, "
-        "but its files become inaccessible, and a running daemon must be restarted."
-    ),
     "src_detach_confirm": (
-        "Detach source '{id}'?\nAll its files are first moved to remaining local "
-        "sources, then the source is detached (the .img is not deleted). Stopping "
-        "the daemon first is recommended."
+        "Detach storage '{id}'?\nAll its files are first moved to other storage on "
+        "this PC, then it is detached."
     ),
     "src_detach_busy": "Preparing detach (moving files)...",
     "src_detach_done": "Detached: {moved} files moved",
     "src_detach_blocked": (
-        "Detach blocked: {unmoved} files have nowhere to move (insufficient local "
-        "capacity). Free space and retry."
+        "Could not detach: there is no room to move {unmoved} files. Free up space "
+        "and try again."
     ),
-    "src_remote_no_detach": (
-        "Remote (other device) storage cannot be detached here. "
-        "Manage it on that device."
-    ),
+    "src_remote_no_detach": "Storage on another device can only be detached on that device.",
     "col_scope": "Location",
     "col_device": "Device",
     "mgmt_panel_title": "Storage · Devices",
@@ -413,71 +350,31 @@ _EN: dict[str, str] = {
     "col_path": "Path",
     "scope_local": "Local",
     "scope_remote": "Remote",
-    "status_online": "Online",
-    "status_offline": "Offline",
+    "status_online": "On",
+    "status_offline": "Off",
     "src_ready": "Ready",
     "src_initializing": "Initialising",
-    "src_kind_loopback": "Loopback",
-    "src_kind_directory": "Directory",
-    "src_init_busy": "Initialising storage...",
-    "transfer_init_block": "Storage is initialising. Please try again shortly.",
-    "enroll": "Register Device",
-    "enroll_title": "Register Device",
-    "enroll_server": "Server URL:",
-    "enroll_code": "Enrolment code (from the web dashboard, e.g. 7KQ2-M9XD):",
-    "enroll_keypw": (
-        "Key backup password (existing account: your current one; "
-        "first device: a new one, 8+ characters):"
-    ),
-    "enroll_keypw2": "Confirm key backup password (first registration only):",
-    "enroll_busy": "Registering device...",
-    "enroll_ok": "Device registered: {device}",
-    "enroll_key_failed": (
-        "The device is registered but key setup failed: {reason}. "
-        "Restore the key with your key backup password."
-    ),
-    "enroll_server_update": (
-        "The server needs updating (it does not support device registration)."
-    ),
-    "restore_key": "Restore Key...",
-    "restore_key_title": "Restore Key",
-    "restore_key_pw": "Key backup password:",
-    "restore_key_busy": "Restoring key...",
-    "restore_key_ok": "Key restored ({result}). Restarting sync.",
-    "restore_key_replace": (
-        "Replace the local key if it differs from the server backup "
-        "(the old key is kept as a .bak file)"
-    ),
-    "restore_key_replace_confirm": (
-        "This replaces the local key file with the key from the server backup. "
-        "The old key is kept as a .bak file in the same folder. Continue?"
-    ),
-    "state_enrollment_required": (
-        "This device was revoked or its sign-in expired, so online features are "
-        "paused. Get a re-enrolment code from the web dashboard and register "
-        "the device again."
-    ),
-    "state_key_missing": (
-        "The key file is missing, so syncing is paused. "
-        "Use File > Restore Key... to restore it."
-    ),
-    "state_key_mismatch": (
-        "The server data does not match the local key, so syncing has stopped "
-        "(the local key is unchanged). To recover, use File > Restore Key... "
-        "and tick the option to replace the local key."
-    ),
-    "state_sync_rejected": (
-        "The server rejected a sync write. Check the client and server versions."
-    ),
-    "logout_busy": "Signing out...",
-    "logout_ok": "Signed out",
-    "nc_pick_dir": "Choose a config/storage folder (an empty folder is recommended)",
-    "nc_server": "Server URL (leave blank for offline-only):",
+    "src_kind_loopback": "Storage file",
+    "src_kind_directory": "Folder",
+    "src_init_busy": "Preparing storage...",
+    "transfer_init_block": "Storage is being prepared. Please try again shortly.",
+    "nc_pick_dir": "StardustFS data folder (an empty folder is recommended)",
+    "nc_server": "Server address (leave blank to use this PC only):",
     "nc_device": "Device name:",
-    "nc_busy": "Creating config...",
-    "nc_done": (
-        "Config created. Use Register Device and enter the enrolment code "
-        "from the web dashboard."
+    "nc_busy": "Creating settings...",
+    # Connection state
+    "server_unreachable": "Not connected to the server · retrying",
+    "server_signed_out": "Not connected",
+    "server_offline_mode": "Using this PC only",
+    "daemon_waiting_server": "Sync: waiting for the server",
+    "status_no_server": "No server",
+    "mgmt_failed": "Could not read the storage and device list. ({msg})",
+    # Backup state
+    "tip_backup_state": (
+        "backed up: the required number of encrypted copies exists.\n"
+        "pending: fewer copies than required. Turn on another device or add storage\n"
+        "to continue. The brackets show copies now / copies required.\n"
+        "—: not backed up yet. The device holding the original must be on."
     ),
     "menu_language": "Language",
     "lang_ko": "한국어",
@@ -488,14 +385,16 @@ _EN: dict[str, str] = {
     "menu_manage": "Manage",
     "menu_file": "File",
     "tray_open": "Open",
-    "tray_quit": "Quit",
-    "tray_minimised": "Minimised to tray.",
-    "tray_hint": "Closing the window does not quit — StardustFS keeps running in "
-                 "the tray. Choose 'Quit' on the tray icon to stop it.",
-    "tray_disabled_hint": "Tray disabled (pystray not installed): closing the window "
-                          "quits. Install: pip install -r requirements.txt",
+    "tray_quit": "Quit (stops syncing)",
+    "tray_hint": (
+        "Syncing continues after you close the window. To stop completely, "
+        "right-click the StardustFS icon in the taskbar tray and choose Quit."
+    ),
+    "tray_disabled_hint": "The tray is unavailable, so closing the window also stops syncing.",
 }
 
+_KO.update(i18n_setup.KO)
+_EN.update(i18n_setup.EN)
 TRANSLATIONS: dict[str, dict[str, str]] = {"ko": _KO, "en": _EN}
 SUPPORTED_LANGS = set(TRANSLATIONS)
 DEFAULT_LANG = "ko"

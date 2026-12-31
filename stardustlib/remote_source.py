@@ -18,7 +18,7 @@ from typing import Any
 import httpx
 
 from stardustlib.auth_client import AuthClient
-from stardustlib.exceptions import AuthenticationError
+from stardustlib.exceptions import AuthenticationError, HolderUnavailableError
 from stardustlib.peer_token import SCOPE_FILE, PeerTokenError, PeerTokenProvider
 from stardustlib.storage_source import StorageSource
 
@@ -216,6 +216,15 @@ class RemoteSource(StorageSource):
                 "RemoteSource '%s' refresh 실패: %s", self._source_id, e
             )
         return self._active
+
+    def update_address(self, address: str | None) -> None:
+        """기기가 새로 신고한 접속 주소로 바꾼다(IP·포트가 바뀐 경우)."""
+        if self._active and address and address != self._peer_address:
+            logger.info(
+                "RemoteSource '%s' 주소 변경: %s → %s",
+                self._source_id, self._peer_address, address,
+            )
+            self._peer_address = address
 
     async def _async_initialize(self) -> None:
         """GET /routing/{device_id}로 접속 주소를 조회한다.
@@ -674,8 +683,13 @@ class RemoteSource(StorageSource):
             # 직접 await한다 (동기 래퍼는 같은 루프 재진입이라 사용 불가).
             return await relay.request_async(op, payload)
         except OSError as relay_error:
-            raise OSError(
+            message = (
                 f"RemoteSource '{self._source_id}': "
                 f"P2P direct failed ({endpoint}: {direct_error}); "
                 f"relay also failed: {relay_error}"
-            ) from relay_error
+            )
+            if getattr(relay_error, "status", None) is None:
+                # 기기의 응답이 아니라 전달 실패다 → 지금 닿지 못한다.
+                raise HolderUnavailableError(
+                    message, self._device_id) from relay_error
+            raise OSError(message) from relay_error

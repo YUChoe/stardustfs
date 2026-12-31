@@ -19,6 +19,8 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 
+from stardustlib.file_util import try_lock, unlock
+
 logger = logging.getLogger(__name__)
 
 _LOCK_TIMEOUT = 10.0
@@ -61,31 +63,20 @@ def _restrict_permissions(path: str) -> None:
 
 @contextmanager
 def file_lock(lock_path: str, timeout: float = _LOCK_TIMEOUT) -> Iterator[None]:
-    """배타적 파일 락 (O_CREAT|O_EXCL 스핀 + 타임아웃).
+    """배타적 파일 락(스핀 + 타임아웃).
 
-    단일 호스트의 daemon/CLI 동시 갱신을 직렬화한다. 타임아웃 시 TimeoutError.
+    단일 호스트의 daemon/CLI 동시 갱신을 직렬화한다. 비정상 종료가 남긴 락은 회수하고,
+    살아 있는 프로세스의 락은 빼앗지 않는다. 타임아웃 시 TimeoutError.
     """
     deadline = time.time() + timeout
-    fd: int | None = None
-    while True:
-        try:
-            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            break
-        except FileExistsError:
-            if time.time() > deadline:
-                raise TimeoutError(
-                    f"자격증명 락 획득 시간 초과: {lock_path}"
-                )
-            time.sleep(_LOCK_POLL)
+    while (fd := try_lock(lock_path)) is None:
+        if time.time() > deadline:
+            raise TimeoutError(f"자격증명 락 획득 시간 초과: {lock_path}")
+        time.sleep(_LOCK_POLL)
     try:
         yield
     finally:
-        if fd is not None:
-            os.close(fd)
-        try:
-            os.remove(lock_path)
-        except OSError:
-            pass
+        unlock(lock_path, fd)
 
 
 class CredentialStore:
@@ -147,8 +138,8 @@ class CredentialStore:
         _restrict_permissions(self._path)
 
     def clear(self) -> None:
-        """저장소 파일과 잔존 tmp/lock을 삭제한다."""
-        for path in (self._path, self._path + ".tmp", self.lock_path):
+        """저장소 파일과 잔존 tmp를 삭제한다(락은 쥔 쪽이 치운다)."""
+        for path in (self._path, self._path + ".tmp"):
             try:
                 if os.path.exists(path):
                     os.remove(path)

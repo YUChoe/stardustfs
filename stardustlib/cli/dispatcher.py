@@ -17,6 +17,7 @@ import sys
 
 from stardustlib.cli import commands, commands_security
 from stardustlib.cli.session import CLISession
+from stardustlib.exceptions import CoreInitError
 
 # 명령 이름 → (핸들러, online 필요, 동기화 필요).
 # 새 명령은 여기와 add_subcommands()에 함께 추가한다.
@@ -126,6 +127,10 @@ def add_subcommands(subparsers, parent=None) -> None:
         help="로컬 키가 다르면 .bak-<시각>으로 보존하고 교체(확인 필요)",
     )
     key_sub.add_parser(
+        "backup", parents=parents,
+        help="이 기기의 키를 새 암호로 서버에 백업(백업이 없거나 암호를 잊은 경우)",
+    )
+    key_sub.add_parser(
         "rewrap", help="키 백업 암호 변경(마스터키는 그대로)", parents=parents
     )
     key_sub.add_parser(
@@ -166,9 +171,12 @@ def run_cli(args) -> int:
         return 2
 
     handler, needs_online, needs_sync = entry
-    if needs_online:
-        return asyncio.run(_run_online(handler, args, needs_sync))
-    return _run_offline(handler, args)
+    try:
+        if needs_online:
+            return asyncio.run(_run_online(handler, args, needs_sync))
+        return _run_offline(handler, args)
+    except CoreInitError:
+        return 1  # 사유는 _build_core 가 로그로 남겼다
 
 
 def _run_offline(handler, args) -> int:

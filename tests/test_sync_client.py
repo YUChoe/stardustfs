@@ -403,6 +403,26 @@ class TestCreateUpload:
         assert metadata_store.lookup("/a.txt").sync_status == "synced"
 
     @pytest.mark.asyncio
+    async def test_change_during_first_upload_is_sent_later(
+        self, sync_client, metadata_store, httpx_mock
+    ):
+        """전송 중에 생긴 변경은 올라가지 않았으므로 synced가 되면 안 된다."""
+        now = time.time()
+        for name in ("a", "b"):
+            metadata_store.insert(f"/{name}", "vol1", name, 10, now, now)
+
+        def respond(_request):
+            metadata_store.set_replication_status("/a", "replicated")
+            metadata_store.insert("/new", "vol1", "new", 1, now, now)
+            return httpx.Response(200, json={"version": 1})
+
+        httpx_mock.add_callback(
+            respond, url="http://test-server/sync/metadata", method="PUT")
+        await sync_client._create_upload()
+        pending = {f.virtual_path for f in metadata_store.get_pending_files()}
+        assert pending == {"/a", "/new"}
+
+    @pytest.mark.asyncio
     async def test_conflict_merges_then_uploads_once_with_cas(
         self, sync_client, metadata_store, httpx_mock, tmp_path
     ):

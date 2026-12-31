@@ -25,6 +25,21 @@ class InvalidKeyError(StardustError):
     """키 길이가 32바이트가 아닐 때 발생."""
 
 
+class HolderUnavailableError(OSError):
+    """청크를 보관한 기기에 닿지 못했다(꺼짐 또는 네트워크). holder는 그 기기의 id."""
+
+    def __init__(self, message: str, holder: str) -> None:
+        super().__init__(message)
+        self.holder = holder
+
+
+class CoreInitError(StardustError):
+    """키·스토리지·메타데이터 초기화 실패로 로컬 코어를 조립할 수 없을 때 발생.
+
+    라이브러리는 이 예외만 던지고, 프로세스 종료는 CLI/daemon 진입점이 결정한다.
+    """
+
+
 # MVP2 추가 예외
 
 class AuthenticationError(StardustError):
@@ -72,6 +87,10 @@ class EnrollmentError(StardustError):
         self.code = code
 
 
+class InvalidServerUrlError(StardustError):
+    """서버 주소 형식이 잘못됐거나 https가 아니다."""
+
+
 class ServerUpdateRequiredError(StardustError):
     """서버가 새 인증 엔드포인트(/enroll, /auth/device-migrate)를 모른다(404).
 
@@ -80,7 +99,17 @@ class ServerUpdateRequiredError(StardustError):
 
 
 class KeyBackupError(StardustError):
-    """키 백업 서버 연동/복원 실패(암호 오류, 해시 불일치 등)."""
+    """키 백업 서버 연동/복원 실패(암호 오류, 해시 불일치 등).
+
+    code 는 화면이 다음 행동을 고르는 데 쓴다: ``wrong_password`` | ``no_backup`` |
+    ``conflict``(로컬 키가 서버 백업과 다름) | ``mismatch``(로컬 키가 서버 데이터와 다름) |
+    ``unverified``(비교할 서버 데이터 없음) | ``data_without_backup``(서버에 데이터만 있고
+    키 백업이 없음) | ``backup_exists`` | ``network`` | ``""``(그 외).
+    """
+
+    def __init__(self, message: str = "", *, code: str = "") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class KeyBackupPreconditionError(KeyBackupError):

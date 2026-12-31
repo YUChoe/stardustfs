@@ -934,6 +934,19 @@ class MetadataStore:
         )
         conn.commit()
 
+    def mark_synced(self, virtual_path: str, version: int) -> None:
+        """업로드를 마친 레코드를 synced로 바꾼다. 업로드 중에 바뀐 레코드는 그대로 둔다.
+
+        무조건 synced로 바꾸면 업로드하는 동안 바뀐 백업 상태 등이 전파되지 않는다.
+        """
+        conn = self._get_conn()
+        conn.execute(
+            "UPDATE files SET sync_status = 'synced' "
+            "WHERE virtual_path = ? AND version = ?",
+            (virtual_path, version),
+        )
+        conn.commit()
+
     def set_replication_status(self, virtual_path: str, status: str) -> None:
         """replication_status를 변경한다 (none|pending|replicated).
 
@@ -1099,7 +1112,8 @@ class MetadataStore:
         conn = self._get_conn()
         cursor = conn.execute(
             "SELECT virtual_path, source_id, physical_path, file_size, "
-            "created_at, modified_at, version, device_id, sync_status, deleted "
+            "created_at, modified_at, version, device_id, sync_status, deleted, "
+            "COALESCE(replication_status, 'none') AS replication_status "
             "FROM files WHERE sync_status = 'pending'"
         )
         results: list[FileMetadata] = []
@@ -1115,6 +1129,8 @@ class MetadataStore:
                 device_id=row["device_id"],
                 sync_status=row["sync_status"],
                 deleted=bool(row["deleted"]),
+                # 빠뜨리면 다른 기기에 항상 'none'으로 전파된다.
+                replication_status=row["replication_status"],
             ))
         return results
 

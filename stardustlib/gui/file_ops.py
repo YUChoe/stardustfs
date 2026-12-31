@@ -15,7 +15,7 @@ import os
 from dataclasses import dataclass
 from tkinter import filedialog, messagebox
 
-from stardustlib.gui import actions
+from stardustlib.gui import actions, errors
 from stardustlib.gui.format import human_bytes, shorten
 from stardustlib.gui.widgets.form_dialog import INT, SAVE, Field, FormDialog
 from stardustlib.gui.widgets.vpath_picker import VPathPicker
@@ -83,7 +83,7 @@ class FileOpsMixin:
         if not pending:
             self._uploading = False
             self._set_progress(0, 0)
-            self._set_status(self.t["upload_all_done"].format(
+            self._set_result(self.t["upload_all_done"].format(
                 ok=self._upload_ok, fail=self._upload_fail,
                 skip=self._upload_skip))
             self._upload_ok = self._upload_fail = self._upload_skip = 0
@@ -117,10 +117,10 @@ class FileOpsMixin:
             else:
                 self._upload_fail += 1
                 item.state = "failed"
-                item.error = str(payload)
+                item.error = errors.describe(payload, self.t)
                 self._show_banner(
                     self.t["upload_log_fail"].format(
-                        name=item.name, msg=payload))
+                        name=item.name, msg=item.error))
             self._render_uploads_now()
             self._upload_next()
 
@@ -136,7 +136,7 @@ class FileOpsMixin:
             return
         for item in remaining:
             self._uploads.remove(item)
-        self._set_status(self.t["upload_cancelled"].format(n=len(remaining)))
+        self._set_result(self.t["upload_cancelled"].format(n=len(remaining)))
         self._render_uploads_now()
 
     def _download(self) -> None:
@@ -154,8 +154,9 @@ class FileOpsMixin:
         cfg = self.config_path
         self._submit(
             lambda: actions.get_file(cfg, remote, local),
-            lambda n: self._set_status(
-                self.t["download_done"].format(path=local, size=human_bytes(n))
+            lambda n: self._set_result(
+                self.t["download_done"].format(
+                    path=os.path.basename(local), size=human_bytes(n))
             ),
             self.t["downloading"].format(name=row["name"]),
         )
@@ -172,9 +173,11 @@ class FileOpsMixin:
 
             def done(ok, payload):
                 if not ok:
-                    dlg.error(str(payload))
+                    self._set_status(t["ready"])
+                    dlg.error(errors.describe(payload, t))
                     return
                 dlg.close()
+                self._set_status(t["ready"])
                 self._after_write()
 
             self._set_status(t["mkdir_busy"])
@@ -218,9 +221,11 @@ class FileOpsMixin:
 
             def done(ok, payload):
                 if not ok:
-                    dlg.error(str(payload))
+                    self._set_status(t["ready"])
+                    dlg.error(errors.describe(payload, t))
                     return
                 dlg.close()
+                self._set_status(t["ready"])
                 self._after_write()
 
             self._set_status(t["rename_busy"])
@@ -309,7 +314,7 @@ class FileOpsMixin:
             text += self.t["backup_delegate_offline"].format(
                 devices=", ".join(d[:8] for d in unreachable)
             )
-        self._set_status(text)
+        self._set_result(text)
         self.refresh()  # 상태 컬럼·요약 갱신
 
     def _restore_selected(self) -> None:
@@ -326,7 +331,7 @@ class FileOpsMixin:
     def _show_restore_result(self, results: list) -> None:
         ok = sum(1 for r in results if r.get("status") == "restored")
         failed = sum(1 for r in results if r.get("status") != "restored")
-        self._set_status(self.t["restore_done"].format(ok=ok, failed=failed))
+        self._set_result(self.t["restore_done"].format(ok=ok, failed=failed))
         self.refresh()  # 상태 컬럼·요약 갱신
 
     def _announce_selected(self) -> None:
@@ -346,7 +351,7 @@ class FileOpsMixin:
         if not result.get("daemon"):
             self._show_banner(self.t["announce_no_daemon"], level="warning")
             return
-        self._set_status(
+        self._set_result(
             self.t["announce_done"].format(count=result.get("announced", 0))
         )
 

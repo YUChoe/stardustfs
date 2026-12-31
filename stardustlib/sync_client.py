@@ -294,7 +294,7 @@ class SyncClient:
                 pass
             # pending → synced 갱신
             for fm in pending_files:
-                self._metadata_store.set_sync_status(fm.virtual_path, "synced")
+                self._metadata_store.mark_synced(fm.virtual_path, fm.version)
             self._record_sync_success()
             logger.info("Metadata uploaded successfully.")
             return
@@ -938,6 +938,10 @@ class SyncClient:
         try:
             token = await self._auth_client.get_valid_token()
 
+            # DB를 읽기 전에 목록을 잡는다. 그 뒤에 바뀐 레코드는 version이 달라
+            # mark_synced가 건너뛰므로 다음 주기에 올라간다.
+            pending_files = self._metadata_store.get_pending_files()
+
             # WAL 모드에서 최신 데이터를 포함하려면 checkpoint 수행
             conn = self._metadata_store._get_conn()
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -967,8 +971,8 @@ class SyncClient:
             except Exception:
                 pass
             # pending → synced 갱신 (중복 업로드로 인한 version 무한 증가 방지)
-            for fm in self._metadata_store.get_pending_files():
-                self._metadata_store.set_sync_status(fm.virtual_path, "synced")
+            for fm in pending_files:
+                self._metadata_store.mark_synced(fm.virtual_path, fm.version)
             self._record_sync_success()
             logger.info("Create upload completed.")
             return
@@ -1158,7 +1162,7 @@ class SyncClient:
             new_version = int(resp.json().get("version", self._last_synced_version))
             self._last_synced_version = new_version
             for fm in pending:
-                self._metadata_store.set_sync_status(fm.virtual_path, "synced")
+                self._metadata_store.mark_synced(fm.virtual_path, fm.version)
             if expired:
                 self._metadata_store.purge_expired_tombstones(
                     self._retention_seconds

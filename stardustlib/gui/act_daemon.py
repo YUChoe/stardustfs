@@ -41,12 +41,21 @@ def daemon_start(config_path: str) -> int:
     daemon의 stdout/stderr는 {metadata_db}.daemon.log로 보낸다 — GUI 콘솔에
     daemon 초기화 로그가 섞여 '초기화 반복'처럼 보이지 않도록 한다(daemon은 GUI와
     별개 프로세스라 자체 코어 초기화를 수행한다).
+
+    서버 응답이 느리면 이 작업이 큐에서 밀려 그 사이 daemon이 떠 있을 수 있다. 띄우기
+    직전에 다시 확인하고, 살아 있으면 그 pid를 돌려준다.
     """
     config = ConfigLoader(config_path).load()
+    status = daemon.read_status(config["metadata_db"])
+    if status.get("running"):
+        return status["pid"]
     log_path = config["metadata_db"] + ".daemon.log"
     log_file = open(log_path, "a", encoding="utf-8")
     # 자식 프로세스가 로그를 UTF-8로 쓰도록 강제(Windows 기본 cp949 → 파일 mojibake 방지).
-    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    # PYINSTALLER_RESET_ENVIRONMENT: 단일 exe의 daemon이 GUI의 임시 압축 해제 폴더를
+    # 물려받지 않고 자기 것을 새로 푼다. 물려받으면 GUI가 끝날 때 인증서까지 지워진다.
+    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8",
+           "PYINSTALLER_RESET_ENVIRONMENT": "1"}
     # 프로즌(PyInstaller) exe에는 stardustfs.py 소스가 없으므로 exe 자신의 daemon
     # 서브커맨드를 직접 호출한다. 소스 실행 시에는 python으로 stardustfs.py를 호출.
     if getattr(sys, "frozen", False):

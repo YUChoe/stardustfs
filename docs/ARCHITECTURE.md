@@ -135,7 +135,7 @@ WebDAV 실시간 마운트는 제거되었다.
 - `cli/`: 단발 명령 디스패처/세션/명령/출력 포매터.
 - `gui/`: Tkinter 파일탐색기. 화면 영역별 모듈(`app`/`panel_files`/`panel_mgmt`/
   `statusbar`/`session`/`file_ops`/`widgets/`)과 Tk 비의존 백엔드 액션(`act_core`,
-  `act_auth`, `act_storage`, `act_files`, `act_daemon`, `act_replication`,
+  `act_auth`, `act_setup`, `act_storage`, `act_files`, `act_daemon`, `act_replication`,
   `act_inventory`; `actions`가 공개 표면). 테마·트레이·다국어는 `theme`/`window_theme`/
   `tray`/`i18n`.
 - 리플리케이션(MVP3): `chunker.py`(암호문 4MiB 청크 split/join), `parity_store.py`

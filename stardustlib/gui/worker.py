@@ -7,10 +7,13 @@ Tkinter는 단일 스레드이고 위젯은 메인 스레드에서만 갱신해�
 
 from __future__ import annotations
 
+import logging
 import queue
 import threading
 from collections.abc import Callable
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 class Worker:
@@ -37,14 +40,24 @@ class Worker:
             try:
                 result = fn()
                 self._results.put((on_done, True, result))
-            except Exception as e:  # noqa: BLE001 — UI에 전달
+            except BaseException as e:  # noqa: BLE001 — UI에 전달
+                # SystemExit 등도 결과로 넘긴다. 여기서 빠져나가면 스레드가 조용히
+                # 끝나 이후의 모든 작업(등록 포함)이 응답하지 않는다.
+                if not isinstance(e, Exception):
+                    logger.error("GUI 작업이 비정상 종료 신호를 냈습니다: %r", e)
                 self._results.put((on_done, False, e))
 
     def poll(self) -> None:
-        """메인 스레드(Tk)에서 주기 호출. 완료된 결과의 콜백을 실행한다."""
-        try:
-            while True:
+        """메인 스레드(Tk)에서 주기 호출. 완료된 결과의 콜백을 실행한다.
+
+        콜백 하나가 실패해도 나머지 결과와 다음 주기 호출은 계속한다.
+        """
+        while True:
+            try:
                 on_done, ok, payload = self._results.get_nowait()
+            except queue.Empty:
+                return
+            try:
                 on_done(ok, payload)
-        except queue.Empty:
-            pass
+            except Exception as e:  # noqa: BLE001 — 폴링 루프를 지킨다
+                logger.error("GUI 결과 처리 실패: %s", e, exc_info=True)

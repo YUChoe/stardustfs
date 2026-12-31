@@ -12,7 +12,7 @@ import uuid
 from stardustlib import chunker
 from stardustlib.chunk_location import KIND_SOURCE, ChunkLocation
 from stardustlib.encryption_engine import EncryptionEngine
-from stardustlib.exceptions import InsufficientStorageError
+from stardustlib.exceptions import HolderUnavailableError, InsufficientStorageError
 from stardustlib.metadata_store import MetadataStore
 from stardustlib.models import ChunkRef, EntryInfo, FileInfo
 from stardustlib.storage_source import StorageSource
@@ -25,6 +25,8 @@ _MANAGED_FILE_RE = re.compile(r"^[0-9a-f]{32}_")
 
 # 청크 네이티브 저장의 평문 청크 크기. 전송 계층 청크(4 MiB)와 맞춘다.
 CHUNK_SIZE = chunker.DEFAULT_CHUNK_SIZE
+# 닿지 못한 보관 기기보다 복제 홀더를 먼저 쓰는 기간(초).
+_HOLDER_DOWN_SECONDS = 60.0
 
 
 class StoragePool:
@@ -64,6 +66,17 @@ class StoragePool:
         # 축출(evicted) 파일 재구체화 콜백: recover_fn(virtual_path) → 복제 홀더에서
         # 복구해 로컬에 재기록(쓰기로 evicted 해제). 온라인 세션/데몬에서 주입.
         self._recover_fn = None
+        # 마운트하지 않은 기기를 마운트하는 콜백: fn(device_id) → RemoteSource | None.
+        self.mount_fn = None
+        # 이 기기가 보관 중인 복제본을 읽는 콜백(네트워크 없음):
+        # fn(virtual_path, index, hash) → bytes | None.
+        self.hosted_fetch_fn = None
+        # 복제 홀더에서 청크를 읽는 콜백: fn(virtual_path, index, hash, skip) → bytes | None.
+        # skip은 방금 닿지 못한 device_id 집합이다.
+        self.replica_fetch_fn = None
+        # 방금 닿지 못한 기기 → 우선순위를 낮춰 둘 시각(monotonic 초). 꺼진 기기에
+        # 청크마다 연결 타임아웃을 반복하지 않고 복제 홀더를 먼저 쓴다.
+        self._holder_down_until: dict[str, float] = {}
 
     def mark_gc_needed(self) -> None:
         """orphan GC가 필요함을 표시한다 (다음 사이클에 1회 스캔).
@@ -78,6 +91,23 @@ class StoragePool:
         read_file이 원격 소유 파일을 이 프록시로 라우팅한다.
         """
         self._remote_devices[device_id] = remote
+
+    def _remote_for(self, device_id: str):
+        """device_id의 프록시를 찾는다. 모르는 기기면 지금 마운트를 시도한다.
+
+        Raises:
+            HolderUnavailableError: 마운트되지 않았거나 오프라인.
+        """
+        remote = self._remote_devices.get(device_id)
+        if remote is None and self.mount_fn is not None:
+            remote = self.mount_fn(device_id)
+        if remote is None:
+            raise HolderUnavailableError(
+                f"보관 기기 미마운트: device={device_id}", device_id)
+        if not self._ensure_remote_active(remote):
+            raise HolderUnavailableError(
+                f"보관 기기 오프라인: device={device_id}", device_id)
+        return remote
 
     # --- 소스 관리 ---
 
@@ -679,11 +709,31 @@ class StoragePool:
 
         카피 간 우열이 없으므로 도달 가능한 카피가 하나라도 있으면 읽기가 성공해야
         한다(Property 7). 로컬 소스 카피를 먼저 쓰고, 없거나 읽지 못하면 다른 기기의
-        카피로 넘어간다. 마지막 시도까지 실패하면 그 오류를 그대로 올린다.
+        카피로 넘어간다. 다른 기기에 묻기 전에 이 기기가 맡아 둔 복제본을 먼저 보고,
+        보관 기기에 모두 닿지 못하면 복제 홀더에서 읽는다. 마지막 시도까지 실패하면
+        그 오류를 그대로 올린다.
         """
         last_error: Exception | None = None
+        unavailable: HolderUnavailableError | None = None
         tried: list[str] = []
-        for candidate in self._chunk_read_order(virtual_path, chunk):
+        now = time.monotonic()
+        order = self._chunk_read_order(virtual_path, chunk)
+        if order and order[0].device_id not in (None, self.device_id):
+            hosted = self._read_replica(self.hosted_fetch_fn, virtual_path, chunk)
+            if hosted is not None:
+                return hosted
+        down = [c for c in order
+                if self._holder_down_until.get(c.device_id or "", 0.0) > now]
+        # None은 복제 홀더를 뜻한다. 방금 닿지 못한 기기는 그 뒤에 다시 시도한다.
+        for candidate in [c for c in order if c not in down] + [None] + down:
+            if candidate is None:
+                skip = {d for d, until in self._holder_down_until.items()
+                        if until > time.monotonic()}
+                data = self._read_replica(
+                    self.replica_fetch_fn, virtual_path, chunk, skip)
+                if data is not None:
+                    return data
+                continue
             tried.append(
                 f"{candidate.device_id or 'local'}/{candidate.source_id}"
             )
@@ -697,7 +747,13 @@ class StoragePool:
                     data = self._read_local_chunk(virtual_path, candidate)
             except OSError as e:
                 last_error = e
+                if isinstance(e, HolderUnavailableError):
+                    unavailable = e
+                    self._holder_down_until[e.holder] = (
+                        time.monotonic() + _HOLDER_DOWN_SECONDS)
                 continue
+            if candidate.device_id:
+                self._holder_down_until.pop(candidate.device_id, None)
             if chunk.hash and chunker.chunk_hash(data) != chunk.hash:
                 last_error = OSError(
                     f"청크 해시 불일치: file={virtual_path} "
@@ -705,11 +761,25 @@ class StoragePool:
                 )
                 continue  # 손상된 카피 → 다음 위치
             return data
-        raise OSError(
+        message = (
             f"청크를 읽을 수 있는 카피가 없습니다: file={virtual_path} "
             f"chunk_index={chunk.index} 시도한 위치={tried or ['(없음)']}"
             + (f" 마지막 오류={last_error}" if last_error else "")
         )
+        if unavailable is not None:
+            raise HolderUnavailableError(message, unavailable.holder)
+        raise OSError(message)
+
+    @staticmethod
+    def _read_replica(fetch_fn, virtual_path: str, chunk: ChunkRef, *args):
+        """복제본을 읽는다. 없으면 None(소유권과 메타데이터는 바꾸지 않는다)."""
+        if fetch_fn is None:
+            return None
+        try:
+            return fetch_fn(virtual_path, chunk.index, chunk.hash, *args)
+        except Exception as e:  # noqa: BLE001 — 원래 오류를 올리도록 None으로 끝낸다
+            logger.info("복제본 읽기 실패(%s #%d): %s", virtual_path, chunk.index, e)
+            return None
 
     def _chunk_read_order(self, virtual_path: str, chunk: ChunkRef) -> list:
         """읽기를 시도할 카피 순서(로컬 우선, 그다음 다른 기기).
@@ -880,17 +950,7 @@ class StoragePool:
         같은 계정이면 master_key가 동일하므로 호출자가 로컬 엔진으로 복호화할 수 있다.
         비활성(오프라인) 프록시는 재라우팅을 1회 시도한다.
         """
-        remote = self._remote_devices.get(chunk.device_id)
-        if remote is None:
-            raise OSError(
-                f"청크 보관 기기 미마운트: device={chunk.device_id} "
-                f"(file={virtual_path} chunk_index={chunk.index})"
-            )
-        if not self._ensure_remote_active(remote):
-            raise OSError(
-                f"청크 보관 기기 오프라인: device={chunk.device_id} "
-                f"(file={virtual_path} chunk_index={chunk.index})"
-            )
+        remote = self._remote_for(chunk.device_id)
         try:
             # 청크 암호문은 전송 청크 한계 안에 들어오므로 단일 read로 받는다.
             return remote.read_from_source(chunk.chunk_ref, chunk.source_id)
@@ -1172,31 +1232,10 @@ class StoragePool:
         같은 계정이면 master_key가 동일하므로 호출자가 로컬 encryption_engine으로
         복호화할 수 있다.
 
-        비활성(오프라인) 프록시는 routing 재조회(refresh)로 한 번 재네고시에이션을
-        시도한다. 디바이스가 그사이 온라인이 되었으면 활성으로 전환되어 읽기가
-        진행된다.
+        비활성(오프라인) 프록시는 routing을 다시 조회해, 그사이 온라인이 되었으면
+        활성으로 바꿔 읽는다.
         """
-        remote = self._remote_devices.get(metadata.device_id)
-        if remote is None:
-            raise OSError(
-                f"원격 디바이스 미마운트: {metadata.device_id}"
-            )
-
-        # 비활성이면 재네고시에이션 1회 시도 (디바이스 재온라인 대응)
-        if not remote.is_active:
-            refresh = getattr(remote, "refresh", None)
-            if callable(refresh):
-                logger.info(
-                    "원격 디바이스 비활성 — 재네고시에이션 시도: %s",
-                    metadata.device_id,
-                )
-                refresh()
-            if not remote.is_active:
-                raise OSError(
-                    f"원격 디바이스 오프라인: {metadata.device_id}"
-                )
-
-        return remote.read_from_source(
+        return self._remote_for(metadata.device_id).read_from_source(
             metadata.physical_path, metadata.source_id, metadata.file_size
         )
 

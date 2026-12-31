@@ -77,7 +77,7 @@ class CLISession:
 
         read_only=True이면 루프백 FAT 이미지를 읽기 전용으로 연다(조회·용량 표시용).
         쓰기는 데몬 단독이므로, GUI/CLI 조회 세션은 read_only로 열어 같은 FAT 이미지를
-        데몬과 동시에 rw로 여는 충돌을 피한다. 실패 시 _build_core가 sys.exit(1) 호출.
+        데몬과 동시에 rw로 여는 충돌을 피한다. 실패 시 CoreInitError가 올라간다.
         """
         # 순환 import 방지를 위해 함수 내부에서 import (stardustfs가 cli를 호출)
         from stardustfs import _build_core
@@ -141,8 +141,12 @@ class CLISession:
             return cls(storage_pool, metadata)
 
         # 키는 등록 때 한 번만 결정한다. 키 파일이 없으면 자동 복원하지 않고
-        # _build_core 가 오류로 종료한다('stardustfs key restore' 안내).
-        storage_pool, metadata, _enc, db_key = _build_core(config)
+        # CoreInitError 가 올라간다(CLI는 'stardustfs key restore' 로 복원).
+        try:
+            storage_pool, metadata, _enc, db_key = _build_core(config)
+        except BaseException:
+            await auth.close()
+            raise
 
         device_name = server.get("device_name", "unknown")
         p2p = config.get("p2p", {})

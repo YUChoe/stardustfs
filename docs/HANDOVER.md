@@ -110,7 +110,7 @@ detach(evacuate 후 분리). "JBOD" 용어를 폐기하고 `StoragePool`로 리�
 
 ### GUI (mvp12)
 Tkinter 파일탐색기. 통합 스토리지 상태 뷰, 하단 스토리지·디바이스 패널, 다크 테마,
-모달 다이얼로그, 브랜드 아이콘, PyInstaller onedir + zip 배포(`.github/workflows/
+모달 다이얼로그, 브랜드 아이콘, PyInstaller onefile(`StardustFS.exe`) 배포(`.github/workflows/
 build-windows.yml`).
 
 ### 파셜 동기화 + 청크 네이티브 저장 (mvp13)
@@ -174,7 +174,7 @@ GUI를 화면 영역별 모듈로 분해, 선택 상태를 따르는 액션, 폴
 - CLI:
   - `stardustfs.py enroll --config <cfg> --code XXXX-XXXX [--server URL]` — 코드 교환 +
     키 생성/복원(키 백업 암호는 getpass 로만 입력).
-  - `stardustfs.py key restore [--replace] | rewrap | upgrade-backup`, `metadata versions |
+  - `stardustfs.py key restore [--replace] | backup | rewrap | upgrade-backup`, `metadata versions |
     restore --version N`.
   - `stardustfs.py logout --config <cfg>` — 서버 `POST /auth/logout` 후 저장소 삭제.
 - 온라인 명령(devices/get/put 등)·daemon·복구는 저장소 토큰을 사용한다. 토큰이

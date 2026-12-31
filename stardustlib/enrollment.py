@@ -13,6 +13,7 @@ import os
 import time
 import uuid
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from stardustlib import client_state, key_setup
 from stardustlib.auth_client import AuthClient
@@ -21,9 +22,11 @@ from stardustlib.device_manager import _get_local_ip, _get_os_info
 from stardustlib.exceptions import (
     AuthenticationError,
     EnrollmentError,
+    InvalidServerUrlError,
     KeyBackupError,
     ServerUpdateRequiredError,
 )
+from stardustlib.file_util import write_json_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +86,7 @@ class EnrollResult:
     user_id: str
     key_status: str | None = None  # created | restored | unchanged | None(미수행)
     key_error: str | None = None  # 키 단계 실패 사유(등록 코드는 이미 소모됨)
+    key_error_code: str = ""  # KeyBackupError.code
 
 
 def server_url_of(config: dict) -> str | None:
@@ -90,22 +94,106 @@ def server_url_of(config: dict) -> str | None:
     return server.get("url") if isinstance(server, dict) else None
 
 
-def set_server_url(config_path: str, url: str) -> None:
-    """config.json의 ``server.url`` 만 갱신한다(다른 필드 보존)."""
+def normalise_server_url(url: str) -> str:
+    """사용자가 입력한 서버 주소를 정규화한다(스킴 생략 → https, 끝 슬래시 제거).
+
+    daemon 은 https 주소만 받는다(config_loader). http 는 루프백(개발·테스트)만 허용한다.
+
+    Raises:
+        InvalidServerUrlError: 호스트가 없거나 https 가 아닌 주소.
+    """
+    text = url.strip()
+    if "://" not in text:
+        text = "https://" + text
+    text = text.rstrip("/")
+    try:
+        parts = urlsplit(text)
+        host = parts.hostname or ""
+        _ = parts.port  # 숫자가 아니면 ValueError
+    except ValueError as e:
+        raise InvalidServerUrlError(f"서버 주소가 올바르지 않습니다: {url}") from e
+    local = host in ("127.0.0.1", "localhost", "::1")
+    if not host or any(ch.isspace() for ch in text) or not (
+        parts.scheme == "https" or (parts.scheme == "http" and local)
+    ):
+        raise InvalidServerUrlError(f"서버 주소가 올바르지 않습니다: {url}")
+    return text
+
+
+def _update_server(config_path: str, **values) -> None:
+    """config.json의 ``server`` 섹션에서 주어진 필드만 갱신한다(다른 필드 보존)."""
     with open(config_path, encoding="utf-8") as f:
         data = json.load(f)
     server = data.get("server")
     if not isinstance(server, dict):
         server = {"device_name": "unknown"}
-    server["url"] = url
+    if all(server.get(k) == v for k, v in values.items()):
+        return
+    server.update(values)
     data["server"] = server
-    with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+    write_json_atomic(config_path, data)
+
+
+def set_server_url(config_path: str, url: str) -> None:
+    """config.json의 ``server.url`` 만 갱신한다(다른 필드 보존)."""
+    _update_server(config_path, url=url)
+
+
+def set_device_name(config_path: str, name: str) -> None:
+    """웹에서 정한 기기 이름을 ``server.device_name`` 에 맞춘다(다른 필드 보존)."""
+    _update_server(config_path, device_name=name)
 
 
 def _connection_address(config: dict) -> str:
     port = (config.get("p2p") or {}).get("port", 9090)
     return f"{_get_local_ip()}:{port}"
+
+
+def _open_auth(config: dict, server_url: str | None) -> AuthClient:
+    url = server_url or server_url_of(config)
+    if not url:
+        raise EnrollmentError("server.url 이 설정되어 있지 않습니다(--server 필요)")
+    return AuthClient(url, credential_store=CredentialStore(config["metadata_db"]))
+
+
+async def _exchange(auth: AuthClient, config: dict, code: str) -> dict:
+    """등록 코드를 기기 토큰으로 바꾼다(응답 유실에 대비해 nonce를 보존한다)."""
+    db = config["metadata_db"]
+    nonce = _load_nonce(db, code)
+    # 결과를 알 수 없는 실패(네트워크/5xx)에 대비해 시도 전에 nonce를 남긴다.
+    _save_nonce(db, code, nonce)
+    try:
+        info = await auth.enroll(
+            code,
+            os_info=_get_os_info(),
+            connection_address=_connection_address(config),
+            client_version=_CLIENT_VERSION,
+            client_nonce=nonce,
+        )
+    except (EnrollmentError, ServerUpdateRequiredError):
+        _clear_nonce(db)  # 서버가 명확히 거부함 → 재사용할 nonce 없음
+        raise
+    _clear_nonce(db)
+    return info
+
+
+async def exchange_code(config: dict, code: str) -> dict:
+    """등록 코드만 교환한다(키는 이어지는 별도 단계에서 정한다 — GUI 등록).
+
+    반환: ``{"device_id", "device_name", "backup_exists", "has_data"}``. 예외는
+    enroll_device 와 같다.
+    """
+    auth = _open_auth(config, None)
+    try:
+        info = await _exchange(auth, config, code)
+        return {
+            "device_id": auth.device_id or "",
+            "device_name": auth.device_name or "",
+            "backup_exists": bool((info.get("key_backup") or {}).get("exists")),
+            "has_data": bool((info.get("metadata") or {}).get("version")),
+        }
+    finally:
+        await auth.close()
 
 
 async def enroll_device(
@@ -119,31 +207,9 @@ async def enroll_device(
         ServerUpdateRequiredError: 서버가 /enroll 을 모름(서버 업데이트 필요).
         AuthenticationError: 네트워크 오류 등.
     """
-    url = server_url or server_url_of(config)
-    if not url:
-        raise EnrollmentError("server.url 이 설정되어 있지 않습니다(--server 필요)")
-    store = CredentialStore(config["metadata_db"])
-    auth = AuthClient(url, credential_store=store)
-    db = config["metadata_db"]
-    nonce = _load_nonce(db, code)
+    auth = _open_auth(config, server_url)
     try:
-        # 결과를 알 수 없는 실패(네트워크/5xx)에 대비해 시도 전에 nonce를 남긴다.
-        _save_nonce(db, code, nonce)
-        try:
-            info = await auth.enroll(
-                code,
-                os_info=_get_os_info(),
-                connection_address=_connection_address(config),
-                client_version=_CLIENT_VERSION,
-                client_nonce=nonce,
-            )
-        except EnrollmentError:
-            _clear_nonce(db)  # 서버가 명확히 거부함 → 재사용할 nonce 없음
-            raise
-        except ServerUpdateRequiredError:
-            _clear_nonce(db)
-            raise
-        _clear_nonce(db)
+        info = await _exchange(auth, config, code)
         result = EnrollResult(auth.device_id or "", auth.user_id or "")
         key_file = config.get("key_file")
         if not key_file:
@@ -157,6 +223,7 @@ async def enroll_device(
         except (KeyBackupError, AuthenticationError) as e:
             logger.error("키 설정 실패(기기 등록은 완료): %s", e)
             result.key_error = str(e)
+            result.key_error_code = getattr(e, "code", "")
         return result
     finally:
         await auth.close()

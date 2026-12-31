@@ -43,12 +43,16 @@ def _get_os_info() -> str:
     return f"{platform.system()} {platform.release()} ({platform.machine()})"
 
 
+def source_type_of(source) -> str:
+    """소스 종류 — 클래스명에서 'Source'를 떼고 소문자로(LoopbackSource→loopback)."""
+    return type(source).__name__.removesuffix("Source").lower()
+
+
 def build_local_source_inventory(storage_pool) -> list[dict]:
     """스토리지 풀의 로컬 소스에서 서버 신고용 인벤토리를 만든다.
 
     원격 소스(is_remote=True)는 제외한다. 각 항목은 식별자/타입/용량/사용 바이트만
     포함하고 물리 경로·파일명은 포함하지 않는다(zero-knowledge).
-    type은 클래스명에서 'Source'를 떼고 소문자로 매핑한다(LoopbackSource→loopback).
     """
     inventory: list[dict] = []
     for source in storage_pool.sources:
@@ -60,15 +64,12 @@ def build_local_source_inventory(storage_pool) -> list[dict]:
         except Exception:  # noqa: BLE001 — 용량 조회 실패 시 0으로 신고
             total = available = 0
         used = max(0, total - available)
-        stype = type(source).__name__
-        if stype.endswith("Source"):
-            stype = stype[: -len("Source")]
         # 소스 단위 상태: 활성(FAT 마운트/접근 가능)이면 ready, 아니면 initializing
         # (스토리지 추가 직후 포맷 전 등). 모든 디바이스가 동일 상태를 보도록 신고한다.
         state = "ready" if getattr(source, "is_active", False) else "initializing"
         inventory.append({
             "source_id": source.source_id,
-            "type": stype.lower(),
+            "type": source_type_of(source),
             "capacity_bytes": total,
             "used_bytes": used,
             "state": state,
@@ -297,10 +298,14 @@ class DeviceManager:
         return self._consecutive_failures
 
     async def _heartbeat_loop(self) -> None:
-        """heartbeat를 주기적으로 전송하는 백그라운드 루프."""
+        """heartbeat를 주기적으로 전송하는 백그라운드 루프.
+
+        시작하자마자 한 번 보낸다. 간격만큼 기다리면 그동안 이 기기가 '꺼짐'으로
+        보이고, 바뀐 접속 주소도 다른 기기에 늦게 알려진다.
+        """
         while True:
-            await asyncio.sleep(self._heartbeat_interval)
             await self._send_heartbeat()
+            await asyncio.sleep(self._heartbeat_interval)
 
     async def _send_heartbeat(self) -> None:
         """단일 heartbeat를 전송하고 결과에 따라 상태를 갱신한다."""

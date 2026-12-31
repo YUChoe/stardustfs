@@ -84,7 +84,7 @@ spec이 응답 필드를 모두 정하지 않은 곳이다. 서버 구현과 다
 - [ ] 릴리스 노트 초안(1절)을 서버 컷오버 안내와 함께 확정한다.
 - [ ] 윈도우 빌드: 태그 `v*` 푸시 시 `.github/workflows/build-windows.yml` 이 `--collect-submodules stardustlib` 로
       새 모듈(`key_setup`, `peer_token`, `peer_auth`, `enrollment`, `metadata_history`, `client_state`)을 포함한다.
-      산출물에서 `stardustfs.exe --help` 에 `enroll`, `key`, `metadata` 가 보이고 `login` 이 없는지 확인한다.
+      산출물에서 `StardustFS.exe --help` 에 `enroll`, `key`, `metadata` 가 보이고 `login` 이 없는지 확인한다.
 - [ ] 서버 가동과 클라이언트 배포물 공개는 같은 작업에서, 서버를 먼저 올린다(서버 절차).
 
 ## 5. 통합 시나리오 (로컬/스테이징 서버 + 새 클라이언트)
